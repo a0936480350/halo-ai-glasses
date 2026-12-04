@@ -1,0 +1,77 @@
+# Halo AI Glasses
+
+用 [Brilliant Labs Halo](https://brilliant.xyz/) AI 眼鏡做的「看見 → 問 AI → 鏡片顯示」小 App（興趣專案）。
+
+眼鏡還沒到貨，所以先在電腦上用官方模擬器把功能做完、測完。
+
+![鏡片畫面](docs/screens.png)
+
+🎬 示範影片：[docs/demo.mp4](docs/demo.mp4)（約 50 秒，模擬器自動操作全部功能）
+
+## 功能
+
+| 操作 | 功能 |
+|---|---|
+| 按鈕按一下 | 拍照 → 問 AI → 答案顯示在鏡片 |
+| 按鈕按兩下 | 隱藏 / 再顯示答案 |
+| 按鈕長按 | 切換模式：英文描述 → 翻譯成中文 → 中文描述 |
+| 點鏡腳 1 下 | 答案翻到下一頁 |
+| 點鏡腳 2 / 3 下 | 看較早 / 較新的答案 |
+| 低頭 / 抬頭 | 暫時隱藏答案 / 再出現 |
+| 閒置 20 秒 | 待機畫面：時間、模式、電量 |
+
+- **中文顯示**：眼鏡內建字型只有英文，所以由手機把文字畫成圖片再傳到鏡片。
+- **圓形鏡片排版**：官方排版從圓的最頂端（最窄處）開始，短句會被切碎；這裡會自動找「行數最少、最置中」的排法。
+
+## 架構
+
+```
+眼鏡（Lua）                         手機（Flutter）
+─────────                          ─────────────
+按鈕 / 點鏡腳 / 低頭  ── 藍牙 ──▶   判斷要做什麼
+拍照，JPEG 傳回       ── 藍牙 ──▶   丟給 AI（現在是假資料）
+畫出文字頁            ◀── 藍牙 ──   把答案排版、畫成圖片
+```
+
+眼鏡本身不能上網，所有邏輯在手機；眼鏡只負責收訊息、拍照、畫畫面、回報操作。
+
+| 路徑 | 內容 |
+|---|---|
+| `halo_app/` | 手機 App（Flutter / iOS） |
+| `halo_app/assets/frame_app.lua` | 眼鏡端程式 |
+| `sim_phone.py` | 電腦假裝成手機，跟模擬器跑完整流程（邏輯跟 Flutter 版相同） |
+| `ai.py` | 問 AI：假資料 / 真的 Claude |
+| `demo_video.py` | 自動操作模擬器並錄成影片 |
+| `hello/` | 最簡單的 Lua 範例 |
+| `Halo開發入門筆記.md` | 開發筆記（架構、Lua 速成、API、訊息代碼、踩坑） |
+
+## 在電腦上跑
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install halo-emulator brilliant-msg pygame 'imageio[ffmpeg]'
+
+.venv/bin/python sim_phone.py           # 開模擬器視窗
+.venv/bin/python sim_phone.py --test    # 自動測一輪，截圖存在 sim_output/
+.venv/bin/python demo_video.py          # 錄示範影片
+```
+
+模擬器鍵盤：空白鍵 / D / L ＝ 按鈕按一下 / 兩下 / 長按，T / 2 / 3 ＝ 點鏡腳，↑ ↓ ＝ 抬頭 / 低頭
+
+## 接真的 AI
+
+預設是假資料，不花錢。要用真的 Claude：
+
+```bash
+.venv/bin/pip install anthropic
+export ANTHROPIC_API_KEY=你的金鑰     # 不要寫進程式碼
+.venv/bin/python sim_phone.py --real-ai 照片.jpg
+```
+
+手機 App 不要直接放 API Key（App 可以被拆包），之後會架一個小後端轉發。
+
+## 待辦
+
+- [ ] 實機測試（等眼鏡到貨）
+- [ ] 校正低頭角度門檻（`frame_app.lua` 的 `HEAD_DOWN_PITCH` / `HEAD_UP_PITCH`）
+- [ ] 決定 AI 供應商、架後端

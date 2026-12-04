@@ -1,0 +1,191 @@
+"""
+demo_video.py — 自動操作模擬器一輪，錄成示範影片（sim_output/demo.mp4）
+
+左邊：鏡片看到的畫面（背景是相機看到的景物，模擬「透過眼鏡看出去」）
+右邊：現在在做什麼、按了什麼
+
+用法：
+    cd ~/Developer/Halo
+    .venv/bin/python demo_video.py
+"""
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+
+import imageio.v2 as imageio
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+import sim_phone
+from halo_emulator import HaloEmulator
+
+W, H = 1280, 720
+FPS = 15
+LENS = 560                      # 鏡片在影片裡的直徑
+LENS_X, LENS_Y = 70, (H - LENS) // 2
+FONT_PATH = "/System/Library/Fonts/STHeiti Medium.ttc"
+F_TITLE = ImageFont.truetype(FONT_PATH, 30)
+F_CAPTION = ImageFont.truetype(FONT_PATH, 40)
+F_KEY = ImageFont.truetype(FONT_PATH, 28)
+F_SMALL = ImageFont.truetype(FONT_PATH, 22)
+
+BG = (24, 26, 32)
+ACCENT = (96, 165, 250)
+
+# (說明, 操作標籤, 動作, 停留秒數)
+def build_steps(emu: HaloEmulator):
+    tap = emu.inject_imu_tap
+    return [
+        ("開機：眼鏡連上手機，顯示目前模式", "", None, 2.5),
+        ("按一下按鈕 → 拍照、問 AI", "按鈕 ×1", emu.inject_button_single, 4.5),
+        ("答案太長自動分頁，點鏡腳翻到第 2 頁", "點鏡腳 ×1", lambda: tap("single"), 3.0),
+        ("再點一下，回到第 1 頁", "點鏡腳 ×1", lambda: tap("single"), 2.5),
+        ("低頭（看路、看手機）→ 答案先藏起來", "低頭 ↓", lambda: emu.set_imu_direction(-40, 0, 0), 2.5),
+        ("抬頭 → 答案再出現", "抬頭 ↑", lambda: emu.set_imu_direction(0, 0, 0), 2.5),
+        ("按兩下按鈕 → 隱藏答案", "按鈕 ×2", emu.inject_button_double, 2.0),
+        ("再按兩下 → 顯示回來", "按鈕 ×2", emu.inject_button_double, 2.5),
+        ("長按 → 切換模式：翻譯成中文", "長按按鈕", emu.inject_button_long, 2.5),
+        ("按一下 → 拍照，把看到的字翻成中文", "按鈕 ×1", emu.inject_button_single, 4.5),
+        ("長按 → 切換模式：中文描述", "長按按鈕", emu.inject_button_long, 2.5),
+        ("按一下 → 用中文描述眼前的東西", "按鈕 ×1", emu.inject_button_single, 4.5),
+        ("點兩下鏡腳 → 看上一個答案（翻譯）", "點鏡腳 ×2", lambda: tap("double"), 3.0),
+        ("再點兩下 → 更早的答案（英文描述）", "點鏡腳 ×2", lambda: tap("double"), 3.0),
+        ("點三下鏡腳 → 回到較新的答案", "點鏡腳 ×3", lambda: tap("triple"), 3.0),
+        ("放著不動一陣子 → 待機畫面（時間、模式、電量）", "（閒置）", "idle", 6.0),
+    ]
+
+
+class Overlay:
+    """錄影執行緒讀的「目前狀態」"""
+    caption = ""
+    key = ""
+    key_time = 0.0
+    step = 0
+    total = 0
+
+
+def make_world(path) -> Image.Image:
+    """鏡片背景：相機看到的景物，模糊、調暗，像透過眼鏡看出去"""
+    img = Image.open(path).convert("RGB").resize((LENS, LENS))
+    img = img.filter(ImageFilter.GaussianBlur(6))
+    return Image.blend(Image.new("RGB", img.size), img, 0.22)
+
+
+def compose(fb: Image.Image, world: Image.Image | None, ov: Overlay) -> np.ndarray:
+    frame = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(frame)
+
+    # ---- 左：鏡片
+    lens = fb.convert("RGB").resize((LENS, LENS), Image.NEAREST)
+    if world is not None:
+        lens = ImageChops.add(world, lens)  # 眼鏡顯示是「疊加光」：黑色＝透明
+    mask = Image.new("L", (LENS, LENS), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, LENS - 1, LENS - 1), fill=255)
+    frame.paste(lens, (LENS_X, LENS_Y), mask)
+    d.ellipse((LENS_X - 6, LENS_Y - 6, LENS_X + LENS + 6, LENS_Y + LENS + 6),
+              outline=(90, 96, 110), width=6)
+    d.text((LENS_X + LENS // 2, LENS_Y + LENS + 14), "鏡片畫面（模擬器）",
+           font=F_SMALL, fill=(140, 146, 160), anchor="mt")
+
+    # ---- 右：說明
+    x = 700
+    d.text((x, 70), "Halo AI 眼鏡 · 功能示範", font=F_TITLE, fill=(230, 232, 238))
+    d.text((x, 115), "假資料模式（不呼叫付費 AI）", font=F_SMALL, fill=(140, 146, 160))
+
+    if ov.total:
+        d.text((x, 200), f"步驟 {ov.step} / {ov.total}", font=F_SMALL, fill=ACCENT)
+        bar_w = 500
+        d.rounded_rectangle((x, 235, x + bar_w, 243), 4, fill=(50, 54, 64))
+        d.rounded_rectangle((x, 235, x + int(bar_w * ov.step / ov.total), 243), 4, fill=ACCENT)
+
+    _wrap_text(d, ov.caption, x, 280, 520, F_CAPTION, (245, 246, 250), 56)
+
+    if ov.key:
+        age = time.monotonic() - ov.key_time
+        glow = max(0.0, 1 - age / 0.8)  # 剛按下時亮一點
+        fill = tuple(int(c * (0.45 + 0.55 * glow)) for c in ACCENT)
+        bbox = d.textbbox((0, 0), ov.key, font=F_KEY)
+        kw = bbox[2] - bbox[0] + 40
+        d.rounded_rectangle((x, 520, x + kw, 576), 12, fill=fill)
+        d.text((x + 20, 548), ov.key, font=F_KEY, fill="white", anchor="lm")
+
+    d.text((x, 640), "空白/D/L＝按鈕　T/2/3＝點鏡腳　↑↓＝頭",
+           font=F_SMALL, fill=(110, 116, 130))
+    return np.asarray(frame)
+
+
+def _wrap_text(d, text, x, y, width, font, fill, line_h):
+    line = ""
+    for ch in text:
+        if d.textlength(line + ch, font=font) > width:
+            d.text((x, y), line, font=font, fill=fill)
+            y += line_h
+            line = ch.lstrip()
+        else:
+            line += ch
+    if line:
+        d.text((x, y), line, font=font, fill=fill)
+
+
+def main() -> None:
+    emu = HaloEmulator()
+    emu.set_battery_level(76)
+    sim_phone.IDLE_SECONDS = 999  # 示範途中先不要進待機
+
+    ready = threading.Event()
+    stop = threading.Event()
+
+    async def phone_main() -> None:
+        app = sim_phone.PhoneApp(emu, use_real_ai=False)
+        await app.start()
+        ready.set()
+        await app.run()
+
+    threading.Thread(target=lambda: asyncio.run(phone_main()), daemon=True).start()
+    if not ready.wait(30):
+        raise SystemExit("❌ 模擬器啟動失敗")
+    time.sleep(0.5)
+
+    ov = Overlay()
+    steps = build_steps(emu)
+    ov.total = len(steps)
+    photo = sim_phone.OUT / "last_photo.jpg"
+    out_path = sim_phone.OUT / "demo.mp4"
+
+    def record() -> None:
+        world = None
+        writer = imageio.get_writer(out_path, fps=FPS, codec="libx264",
+                                    quality=8, macro_block_size=8)
+        next_t = time.monotonic()
+        while not stop.is_set():
+            if world is None and photo.exists() and ov.step >= 2:
+                world = make_world(photo)
+            writer.append_data(compose(emu.get_framebuffer(), world, ov))
+            next_t += 1 / FPS
+            time.sleep(max(0, next_t - time.monotonic()))
+        writer.close()
+
+    if photo.exists():
+        photo.unlink()  # 確保背景用的是這次拍的照片
+    rec = threading.Thread(target=record)
+    rec.start()
+
+    for i, (caption, key, action, hold) in enumerate(steps, 1):
+        ov.step, ov.caption, ov.key, ov.key_time = i, caption, key, time.monotonic()
+        print(f"🎬 {i}/{len(steps)} {caption}")
+        if action == "idle":
+            sim_phone.IDLE_SECONDS = 2
+        elif action:
+            action()
+        time.sleep(hold)
+
+    stop.set()
+    rec.join()
+    emu.stop()
+    print(f"✅ 影片完成：{out_path}")
+
+
+if __name__ == "__main__":
+    main()

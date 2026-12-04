@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 模擬器暫存
+emu.log
+emu.pid
+sim_output/
+
+# macOS
+.DS_Store
+
+# 金鑰（不要上傳）
+.env
