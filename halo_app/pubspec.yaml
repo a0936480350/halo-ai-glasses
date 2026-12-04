@@ -72,6 +72,8 @@ flutter:
     - packages/brilliant_msg/lua/camera.min.lua
     - packages/brilliant_msg/lua/text_page.min.lua
     - assets/frame_app.lua
+    # 聽說練習的題目語音（8 kHz 16-bit PCM，用 macOS say 產生，見 ai.py 的 DRILLS）
+    - assets/drills/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

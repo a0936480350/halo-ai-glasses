@@ -119,3 +119,24 @@ def card_new(card: dict, added: bool) -> str:
     lines = [head, card["word"], f"{card.get('phonetic', '')} {card.get('part_of_speech', '')}".strip(),
              card.get("meaning", ""), card.get("collocation", "")]
     return "\n".join(x for x in lines if x)
+
+
+def _level(value: str) -> int:
+    return int(value) if value.isdigit() else 0  # N/A（沒評估過）當作 0 起算
+
+
+def update_skills(store: VocabStore, word: str, *, listening: bool, speaking: bool) -> dict | None:
+    """聽說練習之後更新這個字的聽力、口說熟練度（真的評估過了才寫，不再是 N/A）。
+    答對 +1、答錯 -1，範圍 0–5；整體 mastery = 已評估技能的平均。
+    單字庫裡沒有這個字就不動，回傳 None"""
+    row = store.find(word)
+    if row is None:
+        return None
+    for field, ok in (("listening_mastery", listening), ("speaking_mastery", speaking)):
+        level = _level(row[field]) + (1 if ok else -1)
+        row[field] = str(max(0, min(5, level)))
+    skills = [row[f] for f in ("listening_mastery", "speaking_mastery", "reading_mastery")]
+    evaluated = [int(v) for v in skills if v.isdigit()]
+    row["mastery"] = str(round(sum(evaluated) / len(evaluated)))
+    store.save()
+    return row

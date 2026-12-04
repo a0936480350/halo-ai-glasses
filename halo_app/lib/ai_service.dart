@@ -18,8 +18,8 @@ class AiAnswer {
 ///   自己架一個小後端（可以直接沿用 ai.py，學單字模式的 prompt 和 JSON 解析都寫好了）。
 /// - 鏡片可以顯示中文（文字會先畫成圖片再傳過去），但還是請 AI 回短一點。
 class AiService {
-  /// 四種模式：長按眼鏡按鈕依序切換（跟 ai.py 的 MODES 一致）
-  static const modes = ['Describe', 'Translate', 'Chinese', 'Learn'];
+  /// 五種模式：長按眼鏡按鈕依序切換（跟 ai.py 的 MODES 一致）
+  static const modes = ['Describe', 'Translate', 'Chinese', 'Learn', 'Speak'];
 
   /// 切換模式時鏡片上顯示的名稱
   static const modeLabels = {
@@ -27,6 +27,7 @@ class AiService {
     'Translate': '翻譯成中文',
     'Chinese': '中文描述',
     'Learn': '學單字',
+    'Speak': '聽說練習',
   };
 
   /// 假資料：故意寫長一點，用來測試翻頁

@@ -182,3 +182,26 @@ List<List<String>> parseCsv(String text) {
   }
   return records;
 }
+
+// ---------------------------------------------------------------- 聽說練習的熟練度
+
+int _level(String? v) => int.tryParse(v ?? '') ?? 0; // N/A（沒評估過）當作 0 起算
+
+/// 聽說練習之後更新這個字的聽力、口說熟練度（真的評估過了才寫，不再是 N/A）。
+/// 答對 +1、答錯 -1，範圍 0–5；整體 mastery = 已評估技能的平均。
+/// 單字庫裡沒有這個字就不動，回傳 null
+Future<Map<String, String>?> updateSkills(VocabStore store, String word,
+    {required bool listening, required bool speaking}) async {
+  final row = store.find(word);
+  if (row == null) return null;
+  for (final (field, ok) in [('listening_mastery', listening), ('speaking_mastery', speaking)]) {
+    row[field] = '${(_level(row[field]) + (ok ? 1 : -1)).clamp(0, 5)}';
+  }
+  final evaluated = ['listening_mastery', 'speaking_mastery', 'reading_mastery']
+      .map((f) => int.tryParse(row[f] ?? ''))
+      .whereType<int>()
+      .toList();
+  row['mastery'] = '${(evaluated.reduce((a, b) => a + b) / evaluated.length).round()}';
+  await store.save();
+  return row;
+}

@@ -15,11 +15,17 @@ CLICK_SUBS_MSG = 0x11 -- Halo: phone asks to receive button clicks
 HEAD_SUBS_MSG = 0x14  -- phone asks to receive head up/down gestures
 TEXT_PAGE_MSG = 0x20  -- a page of text rendered as images (any language, fits the round lens)
 PAGE_INFO_MSG = 0x21  -- page number to show at the bottom: (page << 4) | total
+REC_START_MSG = 0x30  -- start recording the microphone and stream it to the phone
+REC_STOP_MSG = 0x31   -- stop recording (the last audio message is then sent)
+SPK_START_MSG = 0x40  -- get the speaker ready; the phone then streams PCM audio to it
+SPK_STOP_MSG = 0x41   -- stop the speaker
 
 -- Frame to Phone flags
 TAP_MSG = 0x09
 CLICK_MSG = 0x0B -- Halo: button click (1=single, 2=double, 3=long)
 HEAD_MSG = 0x13  -- head gesture (1=looked down, 2=looked up)
+AUDIO_DATA_NON_FINAL_MSG = 0x05 -- a chunk of microphone audio
+AUDIO_DATA_FINAL_MSG = 0x06     -- end of the recording
 
 -- Head gesture thresholds in degrees of pitch.
 -- TODO: check the sign and values on the real glasses (emulator: arrow keys)
@@ -37,6 +43,10 @@ parsers[CLICK_SUBS_MSG] = code.parse_code
 parsers[HEAD_SUBS_MSG] = code.parse_code
 parsers[TEXT_PAGE_MSG] = text_page.parse_text_page -- accumulates: header, then one sprite per line
 parsers[PAGE_INFO_MSG] = code.parse_code
+parsers[REC_START_MSG] = code.parse_code
+parsers[REC_STOP_MSG] = code.parse_code
+parsers[SPK_START_MSG] = code.parse_code
+parsers[SPK_STOP_MSG] = code.parse_code
 
 -- parsers that build up one item from several messages get their previous state
 local accumulating = {}
@@ -45,6 +55,14 @@ accumulating[TEXT_PAGE_MSG] = true
 -- head gesture state
 local head_enabled = false
 local head_is_down = false
+
+-- microphone state: 8 kHz, 16-bit mono PCM (same as the official audio_clip_pcm example)
+local recording = false
+local function audio_chunk_size()
+	-- leave 1 byte for the message code; reads must be an even number of bytes
+	local size = math.min(frame.bluetooth.max_length() - 1, 240)
+	return size - size % 2
+end
 
 -- Halo (0.8.8+) passes the gesture kind ('single'/'double'/'triple') and
 -- fires once per gesture; Frame passes nothing, once per tap.
@@ -227,6 +245,52 @@ handlers[HEAD_SUBS_MSG] = function(parsed_data)
 	print('head gestures: ' .. tostring(head_enabled))
 end
 
+handlers[REC_START_MSG] = function(parsed_data)
+	local rc, err = pcall(frame.microphone.start, {sample_rate = 8000, bit_depth = 16})
+	if rc then
+		recording = true
+	else
+		print(err)
+	end
+end
+
+handlers[REC_STOP_MSG] = function(parsed_data)
+	-- the next read() returns nil, and send_audio() then tells the phone it is done
+	pcall(frame.microphone.stop)
+end
+
+handlers[SPK_START_MSG] = function(parsed_data)
+	if frame.HARDWARE_VERSION ~= "Frame" then
+		local rc, err = pcall(frame.speaker.start,
+			{encoder = "pcm", sample_rate = 8000, bit_depth = 16, channels = 1, volume = 80})
+		if rc == false then
+			print(err)
+		end
+	end
+end
+
+handlers[SPK_STOP_MSG] = function(parsed_data)
+	if frame.HARDWARE_VERSION ~= "Frame" then
+		pcall(frame.speaker.stop)
+	end
+end
+
+-- send waiting microphone audio to the phone (a few chunks per loop so we keep up)
+function send_audio()
+	for i = 1, 20 do
+		local chunk = frame.microphone.read(audio_chunk_size())
+		if chunk == nil then
+			-- microphone stopped: tell the phone the recording is complete
+			pcall(frame.bluetooth.send, string.char(AUDIO_DATA_FINAL_MSG))
+			recording = false
+			return
+		elseif chunk == '' then
+			return
+		end
+		pcall(frame.bluetooth.send, string.char(AUDIO_DATA_NON_FINAL_MSG) .. chunk)
+	end
+end
+
 -- check head angle and tell the phone when it changes between up and down
 function check_head()
 	local d = frame.imu.direction()
@@ -282,13 +346,22 @@ function app_loop()
 					check_head()
 				end
 
+				if recording then
+					send_audio()
+				end
+
 				if frame.HARDWARE_VERSION == "Frame" then
 					if camera.is_auto_exp then
 						camera.run_auto_exposure()
 					end
 				end
 
-				frame.sleep(0.1)
+				-- poll faster while recording so the audio keeps flowing
+				if recording then
+					frame.sleep(0.02)
+				else
+					frame.sleep(0.1)
+				end
 			end
 		)
 		-- Catch the break signal here and clean up the display

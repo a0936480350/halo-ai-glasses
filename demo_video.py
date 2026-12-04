@@ -14,7 +14,10 @@ import asyncio
 import threading
 import time
 
+import subprocess
+
 import imageio.v2 as imageio
+import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
@@ -59,6 +62,13 @@ def build_steps(emu: HaloEmulator):
         ("記得 → 點一下，3 天後再複習", "點鏡腳 ×1", lambda: tap("single"), 3.0),
         ("翻面看答案", "點鏡腳 ×1", lambda: tap("single"), 3.5),
         ("忘了 → 點兩下，明天再複習一次", "點鏡腳 ×2", lambda: tap("double"), 3.5),
+        ("長按 → 切換模式：聽說練習", "長按按鈕", emu.inject_button_long, 2.5),
+        ("按一下 → 骨傳導播一題英文（作答前不顯示題目）", "按鈕 ×1", emu.inject_button_single, 3.5),
+        ("換你用英文回答（模擬器用電腦語音代替你說）", "（說話中）", None, 4.5),
+        ("說完按一下 → AI 批改，先看題目", "按鈕 ×1", emu.inject_button_single, 3.5),
+        ("點鏡腳 → 你剛剛說的", "點鏡腳 ×1", lambda: tap("single"), 3.0),
+        ("點鏡腳 → 更好的說法", "點鏡腳 ×1", lambda: tap("single"), 3.0),
+        ("點鏡腳 → 錯在哪；已自動記進錯誤庫", "點鏡腳 ×1", lambda: tap("single"), 4.5),
     ]
 
 
@@ -143,9 +153,13 @@ def main() -> None:
     ready = threading.Event()
     stop = threading.Event()
 
+    holder: dict = {}
+
     async def phone_main() -> None:
         # 示範用單字庫：先放兩個今天到期的字，才看得到複習流程
-        app = sim_phone.PhoneApp(emu, use_real_ai=False, vocab_path=sim_phone.TEST_VOCAB)
+        app = sim_phone.PhoneApp(emu, use_real_ai=False, vocab_path=sim_phone.TEST_VOCAB,
+                                 errors_path=sim_phone.TEST_ERRORS, play_audio=False)
+        holder["app"] = app
         await app.start()
         ready.set()
         await app.run()
@@ -160,18 +174,24 @@ def main() -> None:
     ov.total = len(steps)
     photo = sim_phone.OUT / "last_photo.jpg"
     out_path = sim_phone.OUT / "demo.mp4"
+    silent_path = sim_phone.OUT / "demo_silent.mp4"
+    t0 = time.monotonic()  # 影片的第 0 秒（配音要對齊這個時間）
 
     def record() -> None:
         world = None
-        writer = imageio.get_writer(out_path, fps=FPS, codec="libx264",
+        writer = imageio.get_writer(silent_path, fps=FPS, codec="libx264",
                                     quality=8, macro_block_size=8)
-        next_t = time.monotonic()
+        written = 0
         while not stop.is_set():
             if world is None and photo.exists() and ov.step >= 2:
                 world = make_world(photo)
-            writer.append_data(compose(emu.get_framebuffer(), world, ov))
-            next_t += 1 / FPS
-            time.sleep(max(0, next_t - time.monotonic()))
+            frame = compose(emu.get_framebuffer(), world, ov)
+            # 影片時間要跟真實時間一樣，配音才對得上：慢了就重複這一格補上
+            due = int((time.monotonic() - t0) * FPS) + 1
+            while written < due:
+                writer.append_data(frame)
+                written += 1
+            time.sleep(max(0, written / FPS - (time.monotonic() - t0)))
         writer.close()
 
     if photo.exists():
@@ -182,6 +202,7 @@ def main() -> None:
     for i, (caption, key, action, hold) in enumerate(steps, 1):
         ov.step, ov.caption, ov.key, ov.key_time = i, caption, key, time.monotonic()
         print(f"🎬 {i}/{len(steps)} {caption}")
+        sim_phone.IDLE_SECONDS = 999  # 只有「閒置」那一步才讓它進待機
         if action == "idle":
             sim_phone.IDLE_SECONDS = 2
         elif action:
@@ -191,7 +212,29 @@ def main() -> None:
     stop.set()
     rec.join()
     emu.stop()
+    add_audio(silent_path, holder["app"].audio_events, t0, out_path)
     print(f"✅ 影片完成：{out_path}")
+
+
+def add_audio(video: "Path", events: list, t0: float, out: "Path") -> None:
+    """把播過的聲音（題目、你的回答）放到影片對應的時間點"""
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    if not events:
+        video.replace(out)
+        return
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(video)]
+    filters, labels = [], []
+    for i, (when, wav) in enumerate(events, 1):
+        cmd += ["-i", str(wav)]
+        delay = max(0, int((when - t0) * 1000))
+        filters.append(f"[{i}:a]aresample=44100,adelay={delay}|{delay}[a{i}]")
+        labels.append(f"[a{i}]")
+    filters.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0[aout]")
+    cmd += ["-filter_complex", ";".join(filters), "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "96k", str(out)]
+    subprocess.run(cmd, check=True)
+    video.unlink()
+    print(f"🔊 配音 {len(events)} 段")
 
 
 if __name__ == "__main__":

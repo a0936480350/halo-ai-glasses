@@ -1,7 +1,7 @@
 """
 ai.py — 「問 AI」的部分
 
-模式：英文描述 / 翻譯成中文 / 中文描述 / 學單字（翻譯＋挑一個多益單字存進單字庫）
+模式：英文描述 / 翻譯成中文 / 中文描述 / 學單字（翻譯＋挑一個多益單字存進單字庫）/ 聽說練習
 
 兩種來源：
 - 假資料（預設）：不花錢，用來測流程
@@ -19,8 +19,8 @@ import base64
 import itertools
 import json
 
-# 四種模式：長按眼鏡按鈕依序切換
-MODES = ["Describe", "Translate", "Chinese", "Learn"]
+# 五種模式：長按眼鏡按鈕依序切換
+MODES = ["Describe", "Translate", "Chinese", "Learn", "Speak"]
 
 # 切換時鏡片上顯示的名稱（鏡片現在能顯示中文了）
 MODE_LABELS = {
@@ -28,6 +28,7 @@ MODE_LABELS = {
     "Translate": "翻譯成中文",
     "Chinese": "中文描述",
     "Learn": "學單字",
+    "Speak": "聽說練習",
 }
 
 # 每種模式要 AI 做什麼
@@ -148,3 +149,104 @@ async def ask_claude(jpeg: bytes, mode: str) -> str | dict:
     if mode == "Learn":
         return parse_learn(text)
     return text or "No answer"
+
+
+# ---------------------------------------------------------------- 聽說練習
+#
+# 流程：眼鏡喇叭播一題 → 你用英文回答（眼鏡麥克風錄音）→ 語音轉文字 → AI 批改
+# 假資料：題目、「你」的回答、批改結果都先寫好；模擬器會用電腦語音念出這個回答，
+# 再灌進眼鏡麥克風，所以錄音那一段是真的有走過去的。
+
+DRILLS = [
+    {
+        "question": "Will you attend the meeting tomorrow?",
+        "word": "attend",
+        "fake_answer": "Yes, I will attend to the meeting.",
+        "fake_check": {
+            "understood": True, "correct": False,
+            "corrected": "Yes, I will attend the meeting.",
+            "explanation": "attend（出席）後面直接接活動，不加 to；attend to 是「處理」的意思。",
+            "category": "Word usage", "related_grammar": "動詞搭配：及物動詞不加介系詞",
+        },
+    },
+    {
+        "question": "When is the deadline for the sales report?",
+        "word": "deadline",
+        "fake_answer": "The deadline is on Friday.",
+        "fake_check": {
+            "understood": True, "correct": True,
+            "corrected": "The deadline is on Friday.",
+            "explanation": "回答正確又自然。也可以說 It's due on Friday.",
+            "category": "", "related_grammar": "",
+        },
+    },
+    {
+        "question": "Which platform does the train to Boston leave from?",
+        "word": "platform",
+        "fake_answer": "It leave from platform three.",
+        "fake_check": {
+            "understood": True, "correct": False,
+            "corrected": "It leaves from platform three.",
+            "explanation": "主詞 It 是第三人稱單數，現在簡單式動詞要加 s：leaves。",
+            "category": "Grammar", "related_grammar": "現在簡單式：第三人稱單數",
+        },
+    },
+]
+_drill_cycle = itertools.cycle(DRILLS)
+
+
+def next_drill(known_words: set[str] | None = None) -> dict:
+    """出下一題。之後接真的 AI：用單字庫裡今天到期的字現場出題"""
+    return next(_drill_cycle)
+
+
+async def transcribe_fake(pcm: bytes, drill: dict) -> str:
+    """假的語音轉文字：直接回這題寫好的回答（模擬器灌進麥克風的就是這句）"""
+    await asyncio.sleep(0.5)
+    return drill["fake_answer"]
+
+
+async def transcribe_real(pcm: bytes, drill: dict) -> str:
+    # 之後二選一：手機端用 iOS 內建語音辨識（免費、離線），或後端用雲端語音轉文字
+    raise NotImplementedError("還沒接語音辨識（手機端用 iOS 內建的就好）")
+
+
+async def check_fake(question: str, answer: str, drill: dict) -> dict:
+    await asyncio.sleep(0.5)
+    return dict(drill["fake_check"])
+
+
+CHECK_PROMPT = """你是多益（TOEIC）口說老師。學生聽到下面的英文題目，用英文口頭回答。
+請判斷：學生有沒有聽懂題目、英文有沒有錯，並給更好的說法（美式英文）。
+只回 JSON，不要其他文字：
+{{"understood": true/false, "correct": true/false, "corrected": "修正後的句子",
+  "explanation": "繁體中文，一句話說明錯在哪", "category": "Grammar / Word usage / Listening / Pronunciation",
+  "related_grammar": "相關文法（繁體中文）"}}
+
+題目：{question}
+學生回答（語音轉文字）：{answer}
+本題要練的單字：{word}"""
+
+
+async def check_claude(question: str, answer: str, drill: dict) -> dict:
+    """真的請 Claude 批改（只傳文字，不傳聲音，很便宜）"""
+    import anthropic
+
+    client = anthropic.AsyncAnthropic()
+    response = await client.beta.messages.create(
+        model=MODEL,
+        max_tokens=2000,
+        output_config={"effort": "low"},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        messages=[{"role": "user", "content": CHECK_PROMPT.format(
+            question=question, answer=answer, word=drill.get("word", ""))}],
+    )
+    text = "".join(b.text for b in response.content if b.type == "text")
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        data = json.loads(text[start:end + 1])
+    except (ValueError, json.JSONDecodeError):
+        return {"understood": True, "correct": True, "corrected": answer,
+                "explanation": "（批改失敗，這題不記錄）", "category": "", "related_grammar": ""}
+    return data

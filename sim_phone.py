@@ -5,7 +5,7 @@ sim_phone.py — 用電腦「假裝成手機」，跟 Halo 模擬器跑完整流
     眼鏡按鈕
         空白鍵 ＝ 按一下：拍照 → 問 AI → 結果顯示在鏡片
         D      ＝ 按兩下：隱藏 / 再顯示答案
-        L      ＝ 長按  ：切換模式（英文描述 → 翻譯成中文 → 中文描述 → 學單字）
+        L      ＝ 長按  ：切換模式（英文描述 → 翻譯成中文 → 中文描述 → 學單字 → 聽說練習）
     點鏡腳
         T      ＝ 點一下：答案翻到下一頁
         2      ＝ 點兩下：看上一個（較早的）答案
@@ -18,6 +18,11 @@ sim_phone.py — 用電腦「假裝成手機」，跟 Halo 模擬器跑完整流
         「學單字」模式拍照 → 翻譯＋一張單字卡，單字自動存進 data/vocabulary.csv
         待機畫面有待複習的字時，點鏡腳開始複習：
             點一下 ＝ 翻面看意思 → 再點一下＝記得、點兩下＝忘了（卡片上寫「1下記得　2下忘了」）
+    聽說練習
+        「聽說練習」模式按一下 → 眼鏡喇叭播一題英文（作答前不顯示題目文字）
+        → 用英文回答（模擬器會用電腦語音代替你說，再灌進眼鏡麥克風）→ 說完按一下
+        → 鏡片顯示：題目、你說的、更好的說法；答錯記進 data/error-log.md
+        （模擬器沒有模擬「手機 → 眼鏡喇叭」那條音訊通道，改用電腦喇叭播放）
 
 眼鏡端跑的就是 halo_app/assets/frame_app.lua（之後真的會傳到眼鏡上的同一支）。
 手機端用 Python 寫，但用的是官方 brilliant_msg 的同一套訊息格式，
@@ -40,18 +45,21 @@ import time
 from pathlib import Path
 
 from brilliant_msg import (
-    CircularTextLayout, ClickType, RxClick, RxPhoto, RxTap,
+    CircularTextLayout, ClickType, RxAudio, RxClick, RxPhoto, RxTap,
     TxCaptureSettings, TxCode, TxPlainText, TxTextPage,
 )
 from halo_emulator import EmulatorBrilliantMsg, HaloEmulator
 
 import ai
+import errorlog
+import speech
 import vocab
 
 HERE = Path(__file__).resolve().parent
 FRAME_APP = HERE / "halo_app" / "assets" / "frame_app.lua"
 OUT = HERE / "sim_output"
 VOCAB_PATH = HERE / "data" / "vocabulary.csv"   # 跟 TOEIC-Learning 同格式的單字庫
+ERRORS_PATH = HERE / "data" / "error-log.md"    # 跟 TOEIC-Learning 同格式的錯誤庫
 
 # 訊息代碼：要跟 frame_app.lua 一致
 TEXT_MSG = 0x0A        # 手機 → 眼鏡：純文字（這裡只拿來清畫面）
@@ -63,6 +71,12 @@ TEXT_PAGE_MSG = 0x20   # 手機 → 眼鏡：一頁文字（畫成圖片，中�
 PAGE_INFO_MSG = 0x21   # 手機 → 眼鏡：頁碼
 BATTERY_MSG = 0x0C     # 眼鏡 → 手機：電量
 HEAD_MSG = 0x13        # 眼鏡 → 手機：1=低頭、2=抬頭
+REC_START_MSG = 0x30   # 手機 → 眼鏡：開始錄音（錄到的聲音用 0x05 / 0x06 傳回來）
+REC_STOP_MSG = 0x31    # 手機 → 眼鏡：停止錄音
+SPK_START_MSG = 0x40   # 手機 → 眼鏡：喇叭準備好，接著串流 PCM 過去
+SPK_STOP_MSG = 0x41    # 手機 → 眼鏡：關喇叭
+
+ANSWER_TIMEOUT = 12    # 錄音最長幾秒（忘了按也會自動停）
 
 # 鏡片文字排版：圓形、置中。
 # 用 Arial Unicode：中文和 KK 音標（ə ɔ ɛ ʃ…）都有；黑體缺音標符號
@@ -129,12 +143,24 @@ def make_pages(text: str) -> list:
 # ---------------------------------------------------------------- 手機 App
 
 class PhoneApp:
-    def __init__(self, emu: HaloEmulator, use_real_ai: bool, vocab_path: Path = VOCAB_PATH) -> None:
+    def __init__(self, emu: HaloEmulator, use_real_ai: bool, vocab_path: Path = VOCAB_PATH,
+                 errors_path: Path = ERRORS_PATH, play_audio: bool = True) -> None:
         self.emu = emu
         self.frame = EmulatorBrilliantMsg(emu)
         self.ask = ai.ask_claude if use_real_ai else ai.ask_fake
+        self.transcribe = ai.transcribe_real if use_real_ai else ai.transcribe_fake
+        self.check = ai.check_claude if use_real_ai else ai.check_fake
         self.mode = ai.MODES[0]
         self.vocab = vocab.VocabStore(vocab_path)
+        self.errors = errorlog.ErrorLog(errors_path)
+
+        # 聽說練習
+        self.play_audio = play_audio   # 在電腦喇叭播放（代替骨傳導）；自動測試時關掉
+        self.audio_events: list[tuple[float, Path]] = []  # 播過的聲音（錄示範影片時拿來配音）
+        self.drill: dict | None = None
+        self.drill_busy = False        # 正在播題目
+        self.recording = False         # 正在錄你的回答
+        self.rec_timer: asyncio.Future | None = None
 
         # 問過的答案（新的在最後）。每個答案是幾段文字，每段從新的一頁開始
         # （學單字：第一段是翻譯、第二段是單字卡）
@@ -206,6 +232,7 @@ class PhoneApp:
         self.photos = await RxPhoto(upright=False).attach(self.frame)
         clicks = await RxClick().attach(self.frame)
         taps = await RxTap().attach(self.frame)
+        self.audio_clips = await RxAudio().attach(self.frame)  # 麥克風錄音（整段錄完才交出來）
 
         def on_head(data: bytes) -> None:  # 在眼鏡的執行緒被呼叫
             loop.call_soon_threadsafe(self.events.put_nowait, ("head", data[1]))
@@ -238,7 +265,13 @@ class PhoneApp:
             self.review = None
             print("⏹ 結束複習")
         if click == ClickType.SINGLE:
-            await self.capture_and_ask()
+            if self.mode == "Speak":
+                if self.recording:
+                    await self.finish_drill()
+                elif not self.drill_busy:
+                    await self.start_drill()
+            else:
+                await self.capture_and_ask()
         elif click == ClickType.DOUBLE:
             await self.toggle_answer()
         elif click == ClickType.LONG:
@@ -292,6 +325,8 @@ class PhoneApp:
             await self.show("還沒有答案")
 
     async def switch_mode(self) -> None:
+        if self.recording:  # 錄音中切模式：這題不算
+            await self.cancel_recording()
         i = ai.MODES.index(self.mode)
         self.mode = ai.MODES[(i + 1) % len(ai.MODES)]
         self.answer_visible = False
@@ -319,6 +354,125 @@ class PhoneApp:
         elif taps == 3 and self.hist_idx < len(self.history) - 1:  # 較新的答案
             await self.open_answer(self.hist_idx + 1)
             print(f"⏩ 第 {self.hist_idx + 1}/{len(self.history)} 個答案")
+
+    # ---- 聽說練習 ----
+
+    async def speaker_play(self, pcm: bytes) -> None:
+        """把聲音送到眼鏡喇叭。
+        真眼鏡：每 25 ms 送 400 bytes 到音訊通道（官方 audio_clip_pcm 的做法）。
+        模擬器沒有這條通道，所以改成在電腦喇叭播放，並等它播完。"""
+        OUT.mkdir(exist_ok=True)
+        path = OUT / f"audio_{len(self.audio_events):02d}.wav"
+        path.write_bytes(speech.pcm_to_wav(pcm))
+        self.audio_events.append((time.monotonic(), path))
+        if self.play_audio:
+            speech.play_local(path)
+        await asyncio.sleep(speech.duration(pcm) + 0.3)
+
+    async def start_drill(self) -> None:
+        self.drill_busy = True
+        try:
+            self.drill = ai.next_drill({r["word"] for r in self.vocab.rows})
+            question = self.drill["question"]
+            print(f"🎧 出題：{question}")
+            pcm = await asyncio.to_thread(speech.tts_pcm, question)
+
+            # 規範：作答前不顯示題目文字，只說「聽題目」
+            await self.show("聽題目…\n（骨傳導播放）")
+            await self.frame.send_message(SPK_START_MSG, TxCode(value=1).pack())
+            await self.speaker_play(pcm)
+            await self.frame.send_message(SPK_STOP_MSG, TxCode(value=1).pack())
+
+            await self.show("換你回答\n用英文說\n說完按一下")
+            await self.frame.send_message(REC_START_MSG, TxCode(value=1).pack())
+            self.recording = True
+            self.rec_timer = asyncio.ensure_future(self._auto_stop())
+            asyncio.ensure_future(self.simulate_learner(self.drill["fake_answer"]))
+        finally:
+            self.drill_busy = False
+
+    async def simulate_learner(self, answer: str) -> None:
+        """模擬器專用：用電腦語音代替你說英文，灌進眼鏡的麥克風。
+        真眼鏡上這段不存在，麥克風錄到的就是你本人的聲音。"""
+        await asyncio.sleep(0.4)  # 等眼鏡把麥克風打開
+        pcm = await asyncio.to_thread(speech.tts_pcm, answer, speech.LEARNER_VOICE)
+        if not self.recording:  # 還沒說就已經按停了，這段聲音不要灌進去
+            return
+        OUT.mkdir(exist_ok=True)
+        path = OUT / f"audio_{len(self.audio_events):02d}.wav"
+        path.write_bytes(speech.pcm_to_wav(pcm))
+        self.audio_events.append((time.monotonic(), path))
+        if self.play_audio:
+            speech.play_local(path)
+        self.emu.inject_microphone_data(pcm)
+
+    async def _auto_stop(self) -> None:
+        await asyncio.sleep(ANSWER_TIMEOUT)
+        if self.recording:
+            print("⏱ 錄音時間到，自動停止")
+            await self.events.put(("click", ClickType.SINGLE))
+
+    async def _stop_mic(self) -> bytes:
+        """停止錄音，拿回整段聲音"""
+        self.recording = False
+        if self.rec_timer:
+            self.rec_timer.cancel()
+        await self.frame.send_message(REC_STOP_MSG, TxCode(value=1).pack())
+        try:
+            clip = await asyncio.wait_for(self.audio_clips.get(), timeout=5)
+            await asyncio.wait_for(self.audio_clips.get(), timeout=1)  # 結尾的 None
+        except asyncio.TimeoutError:
+            return b""
+        return clip or b""
+
+    async def cancel_recording(self) -> None:
+        await self._stop_mic()
+        print("⏹ 取消這題")
+
+    async def finish_drill(self) -> None:
+        clip = await self._stop_mic()
+        drill = self.drill
+        OUT.mkdir(exist_ok=True)
+        (OUT / "last_answer.wav").write_bytes(speech.pcm_to_wav(clip))
+        print(f"🎙 錄到 {speech.duration(clip):.1f} 秒 → sim_output/last_answer.wav")
+        if not clip:
+            await self.show("沒有錄到聲音\n再按一下重來")
+            return
+
+        await self.show("批改中…")
+        try:
+            answer = await self.transcribe(clip, drill)
+            result = await self.check(drill["question"], answer, drill)
+        except NotImplementedError as e:
+            await self.show(str(e))
+            return
+        except Exception as e:
+            print(f"❌ 批改錯誤：{e!r}")
+            await self.show("批改出錯了，請再試一次")
+            return
+        print(f"🗣 你說：{answer}")
+
+        parts = [f"題目\n{drill['question']}", f"你說\n{answer}"]
+        if result.get("correct"):
+            parts.append(f"很好！\n{result['explanation']}")
+            print("✅ 答對")
+        else:
+            err_id = self.errors.add(
+                source="Speaking", category=result.get("category", ""),
+                original=answer, corrected=result["corrected"],
+                explanation=result["explanation"], related_grammar=result.get("related_grammar", ""))
+            parts.append(f"更好的說法\n{result['corrected']}")
+            parts.append(f"{result['explanation']}\n\n已記進錯誤庫 {err_id}")
+            print(f"📝 {err_id}：{result['corrected']}")
+
+        row = vocab.update_skills(self.vocab, drill["word"],
+                                  listening=bool(result.get("understood")),
+                                  speaking=bool(result.get("correct")))
+        if row:
+            print(f"   {drill['word']}：聽力 {row['listening_mastery']}、口說 {row['speaking_mastery']}")
+
+        self.history.append(parts)
+        await self.open_answer(len(self.history) - 1)
 
     # ---- 頭部手勢 ----
 
@@ -390,8 +544,8 @@ class PhoneApp:
     async def idle_watch(self) -> None:
         while True:
             await asyncio.sleep(1)
-            if self.review is not None:
-                continue  # 複習中不要跳回待機畫面
+            if self.review is not None or self.recording or self.drill_busy:
+                continue  # 複習、聽說練習中不要跳回待機畫面
             if not self.idle and time.monotonic() - self.last_activity > IDLE_SECONDS:
                 self.idle = True
                 print("💤 進入待機畫面")
@@ -419,12 +573,14 @@ class PhoneApp:
 # ---------------------------------------------------------------- 自動測試
 
 TEST_VOCAB = OUT / "test_vocabulary.csv"
+TEST_ERRORS = OUT / "test_error-log.md"
 
 
 def seed_test_vocab() -> None:
     """--test 用的單字庫：先放兩個「今天到期」的字，才測得到複習流程"""
-    if TEST_VOCAB.exists():
-        TEST_VOCAB.unlink()
+    for path in (TEST_VOCAB, TEST_ERRORS):
+        if path.exists():
+            path.unlink()
     store = vocab.VocabStore(TEST_VOCAB)
     for card in [
         {"word": "deadline", "phonetic": "[ˋdɛdˏlaɪn]", "part_of_speech": "n.",
@@ -485,10 +641,34 @@ async def self_test(app: PhoneApp, stop: threading.Event) -> None:
         await asyncio.sleep(1.0)
         snapshot(emu, name)
 
+    IDLE_SECONDS = 999  # 後面不要再跳待機畫面
+
+    # 聽說練習：第 1 題答錯（記進錯誤庫）、第 2 題答對
+    speak_steps = [
+        ("18_speak_mode", emu.inject_button_long, 1.0),        # 學單字 → 聽說練習
+        ("19_speak_listen", emu.inject_button_single, 1.5),    # 播題目中
+        ("20_speak_answer", None, 5.0),                        # 換你回答（模擬你說話）
+        ("21_speak_question", emu.inject_button_single, 2.5),  # 說完 → 批改 → 題目
+        ("22_speak_said", lambda: tap("single"), 1.0),
+        ("23_speak_better", lambda: tap("single"), 1.0),
+        ("24_speak_explain", lambda: tap("single"), 1.0),
+        ("25_speak2_answer", emu.inject_button_single, 7.0),   # 第 2 題：聽完、回答中
+        ("26_speak2_question", emu.inject_button_single, 2.5),
+        ("27_speak2_good", lambda: (tap("single"), tap("single")), 1.5),
+    ]
+    for name, action, wait in speak_steps:
+        if action:
+            action()
+        await asyncio.sleep(wait)
+        snapshot(emu, name)
+
+    print("📝 測試後的錯誤庫：")
+    print(TEST_ERRORS.read_text(encoding="utf-8") if TEST_ERRORS.exists() else "（沒有）")
     print("📒 測試後的單字庫：")
     for row in vocab.VocabStore(TEST_VOCAB).rows:
         print(f"   {row['word']:<10} source={row['source']:<7} count={row['review_count']} "
-              f"next={row['next_review']} reading={row['reading_mastery']} listening={row['listening_mastery']}")
+              f"next={row['next_review']} reading={row['reading_mastery']} "
+              f"listening={row['listening_mastery']} speaking={row['speaking_mastery']} mastery={row['mastery']}")
     print("🧪 測試完成，截圖在 sim_output/")
     stop.set()
 
@@ -564,7 +744,10 @@ def main() -> None:
         seed_test_vocab()
 
     async def phone_main() -> None:
-        app = PhoneApp(emu, real_ai, TEST_VOCAB if test_mode else VOCAB_PATH)
+        app = PhoneApp(emu, real_ai,
+                       vocab_path=TEST_VOCAB if test_mode else VOCAB_PATH,
+                       errors_path=TEST_ERRORS if test_mode else ERRORS_PATH,
+                       play_audio=not test_mode)
         await app.start()
         print(__doc__.split("眼鏡端跑的")[0].split("操作", 1)[1])  # 印出操作說明
         if real_ai:
@@ -584,7 +767,7 @@ def main() -> None:
     threading.Thread(target=run_phone, daemon=True).start()
 
     if test_mode:
-        stop.wait(timeout=90)
+        stop.wait(timeout=150)
     else:
         window(emu, stop)
 

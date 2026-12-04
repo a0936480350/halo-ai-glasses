@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:brilliant_msg/rx/audio.dart';
 import 'package:brilliant_msg/rx/click.dart';
 import 'package:brilliant_msg/rx/tap.dart';
 import 'package:brilliant_msg/tx/code.dart';
 import 'package:brilliant_msg/tx/plain_text.dart';
 import 'package:brilliant_msg/tx/text_page.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:logging/logging.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:simple_brilliant_app/brilliant_vision_app.dart';
@@ -15,6 +16,7 @@ import 'package:simple_brilliant_app/simple_brilliant_app.dart';
 
 import 'ai_service.dart';
 import 'lens_text.dart';
+import 'speaking.dart';
 import 'vocab_store.dart';
 
 // 「拍照 → 問 AI → 在鏡片顯示結果」
@@ -28,6 +30,9 @@ import 'vocab_store.dart';
 //   閒置 20 秒 → 待機畫面（時間、模式、電量、待複習單字數）
 //   學單字    「學單字」模式拍照 → 翻譯＋單字卡，自動存進單字庫（App 文件夾的 vocabulary.csv）
 //             待機時點鏡腳開始複習：點一下翻面 → 點一下記得／點兩下忘了
+//   聽說練習  「聽說練習」模式按一下 → 眼鏡喇叭播一題（作答前不顯示題目文字）
+//             → 用英文回答（眼鏡麥克風錄音）→ 說完按一下 → 題目／你說的／更好的說法
+//             答錯記進錯誤庫（App 文件夾的 error-log.md，格式同 TOEIC-Learning）
 
 void main() => runApp(const MainApp());
 
@@ -40,6 +45,12 @@ const int headSubsMsg = 0x14; // 手機 → 眼鏡：訂閱抬頭/低頭
 const int textPageMsg = 0x20; // 手機 → 眼鏡：一頁文字（畫成圖片）
 const int pageInfoMsg = 0x21; // 手機 → 眼鏡：頁碼
 const int headMsg = 0x13; // 眼鏡 → 手機：1=低頭、2=抬頭
+const int recStartMsg = 0x30; // 手機 → 眼鏡：開始錄音（聲音用 0x05 / 0x06 傳回來）
+const int recStopMsg = 0x31; // 手機 → 眼鏡：停止錄音
+const int spkStartMsg = 0x40; // 手機 → 眼鏡：喇叭準備好，接著串流 PCM
+const int spkStopMsg = 0x41; // 手機 → 眼鏡：關喇叭
+
+const answerTimeout = Duration(seconds: 12); // 錄音最長幾秒（忘了按也會自動停）
 
 const idleAfter = Duration(seconds: 20);
 
@@ -69,6 +80,15 @@ class MainAppState extends State<MainApp>
   bool _hiddenByHead = false; // 是不是因為低頭才隱藏的
 
   VocabStore? _vocab; // 單字庫（跟 TOEIC-Learning 同格式）
+  ErrorLog? _errors; // 錯誤庫（跟 TOEIC-Learning 同格式）
+
+  // 聽說練習
+  final _speaking = SpeakingService();
+  Drill? _drill;
+  bool _drillBusy = false; // 正在播題目
+  bool _recording = false; // 正在錄你的回答
+  Future<Uint8List>? _clip; // 這次錄音的結果（錄完才會有）
+  Timer? _recTimer;
   bool _idle = false; // 現在是不是待機畫面
 
   // 單字複習（null ＝ 沒在複習）
@@ -99,7 +119,10 @@ class MainAppState extends State<MainApp>
     final dir = await getApplicationDocumentsDirectory();
     final store = VocabStore(File('${dir.path}/vocabulary.csv'));
     await store.load();
-    setState(() => _vocab = store);
+    setState(() {
+      _vocab = store;
+      _errors = ErrorLog(File('${dir.path}/error-log.md'));
+    });
   }
 
   @override
@@ -199,7 +222,15 @@ class MainAppState extends State<MainApp>
     }
     switch (type) {
       case ClickType.single:
-        startPipeline();
+        if (_mode == 'Speak') {
+          if (_recording) {
+            await finishDrill();
+          } else if (!_drillBusy) {
+            await startDrill();
+          }
+        } else {
+          startPipeline();
+        }
       case ClickType.double:
         await toggleAnswer();
       case ClickType.long:
@@ -223,6 +254,7 @@ class MainAppState extends State<MainApp>
   }
 
   Future<void> switchMode() async {
+    if (_recording) await _stopMic(); // 錄音中切模式：這題不算
     final i = AiService.modes.indexOf(_mode);
     setState(() => _mode = AiService.modes[(i + 1) % AiService.modes.length]);
     _answerVisible = false;
@@ -296,6 +328,92 @@ class MainAppState extends State<MainApp>
     }
   }
 
+  // ------------------------------------------------------------ 聽說練習
+
+  /// 把聲音送到眼鏡喇叭：每 25 ms 送 400 bytes（8 kHz 16-bit），官方 audio_clip_pcm 的做法
+  Future<void> speakerPlay(Uint8List pcm) async {
+    await frame!.sendMessage(spkStartMsg, TxCode(value: 1).pack());
+    const chunkBytes = 400;
+    for (var offset = 0; offset < pcm.length; offset += chunkBytes) {
+      final sw = Stopwatch()..start();
+      final end = (offset + chunkBytes).clamp(0, pcm.length);
+      await frame!.sendAudio(pcm.sublist(offset, end));
+      final wait = 25 - sw.elapsedMilliseconds;
+      if (wait > 0) await Future.delayed(Duration(milliseconds: wait));
+    }
+    await Future.delayed(const Duration(milliseconds: 300)); // 等最後一段播完
+    await frame!.sendMessage(spkStopMsg, TxCode(value: 1).pack());
+  }
+
+  Future<void> startDrill() async {
+    if (frame == null) return;
+    _drillBusy = true;
+    try {
+      final drill = _speaking.nextDrill();
+      _drill = drill;
+      final pcm = (await rootBundle.load(drill.audioAsset)).buffer.asUint8List();
+
+      // 規範：作答前不顯示題目文字，只說「聽題目」
+      await show('聽題目…\n（骨傳導播放）');
+      await speakerPlay(pcm);
+
+      await show('換你回答\n用英文說\n說完按一下');
+      _clip = RxAudio().attach(frame!.dataResponse).first; // 錄完會收到整段聲音
+      await frame!.sendMessage(recStartMsg, TxCode(value: 1).pack());
+      _recording = true;
+      _recTimer = Timer(answerTimeout, () {
+        if (_recording) finishDrill(); // 忘了按也會自動停
+      });
+    } finally {
+      _drillBusy = false;
+    }
+  }
+
+  /// 停止錄音，拿回整段聲音
+  Future<Uint8List> _stopMic() async {
+    _recording = false;
+    _recTimer?.cancel();
+    await frame!.sendMessage(recStopMsg, TxCode(value: 1).pack());
+    try {
+      return await _clip!.timeout(const Duration(seconds: 5));
+    } catch (_) {
+      return Uint8List(0);
+    }
+  }
+
+  Future<void> finishDrill() async {
+    final clip = await _stopMic();
+    final drill = _drill!;
+    if (clip.isEmpty) {
+      await show('沒有錄到聲音\n再按一下重來');
+      return;
+    }
+
+    await show('批改中…');
+    final answer = await _speaking.transcribe(clip, drill);
+    final result = await _speaking.check(drill.question, answer, drill);
+
+    final parts = ['題目\n${drill.question}', '你說\n$answer'];
+    if (result.correct) {
+      parts.add('很好！\n${result.explanation}');
+    } else {
+      final id = await _errors!.add(
+        source: 'Speaking', category: result.category,
+        original: answer, corrected: result.corrected,
+        explanation: result.explanation, relatedGrammar: result.relatedGrammar,
+      );
+      parts.add('更好的說法\n${result.corrected}');
+      parts.add('${result.explanation}\n\n已記進錯誤庫 $id');
+    }
+    if (_vocab != null) {
+      await updateSkills(_vocab!, drill.word, listening: result.understood, speaking: result.correct);
+    }
+
+    _history.add(parts);
+    await openAnswer(_history.length - 1);
+    _activity();
+  }
+
   // ------------------------------------------------------------ 單字複習（走路複習）
 
   Future<void> startReview() async {
@@ -344,7 +462,7 @@ class MainAppState extends State<MainApp>
     _clockTimer?.cancel();
     _idleTimer?.cancel();
     _idleTimer = Timer(idleAfter, () {
-      if (_review != null) return; // 複習中不要跳回待機畫面
+      if (_review != null || _recording || _drillBusy) return; // 複習、聽說練習中不要跳回待機畫面
       _idle = true;
       showIdle();
       // 對齊下一分鐘再開始每分鐘更新
@@ -359,7 +477,7 @@ class MainAppState extends State<MainApp>
   }
 
   Future<void> showIdle() async {
-    if (_processing || _review != null) return;
+    if (_processing || _review != null || _recording || _drillBusy) return;
     final now = DateTime.now();
     final time = '${now.hour.toString().padLeft(2, '0')}:'
         '${now.minute.toString().padLeft(2, '0')}';
