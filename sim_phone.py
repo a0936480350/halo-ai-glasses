@@ -5,7 +5,7 @@ sim_phone.py — 用電腦「假裝成手機」，跟 Halo 模擬器跑完整流
     眼鏡按鈕
         空白鍵 ＝ 按一下：拍照 → 問 AI → 結果顯示在鏡片
         D      ＝ 按兩下：隱藏 / 再顯示答案
-        L      ＝ 長按  ：切換模式（英文描述 → 翻譯成中文 → 中文描述）
+        L      ＝ 長按  ：切換模式（英文描述 → 翻譯成中文 → 中文描述 → 學單字）
     點鏡腳
         T      ＝ 點一下：答案翻到下一頁
         2      ＝ 點兩下：看上一個（較早的）答案
@@ -13,7 +13,11 @@ sim_phone.py — 用電腦「假裝成手機」，跟 Halo 模擬器跑完整流
     頭部
         ↓      ＝ 低頭：暫時隱藏答案
         ↑      ＝ 抬頭：答案再出現
-    閒置一段時間沒操作 → 待機畫面（時間、模式、電量）
+    閒置一段時間沒操作 → 待機畫面（時間、模式、電量、待複習單字數）
+    學單字
+        「學單字」模式拍照 → 翻譯＋一張單字卡，單字自動存進 data/vocabulary.csv
+        待機畫面有待複習的字時，點鏡腳開始複習：
+            點一下 ＝ 翻面看意思 → 再點一下＝記得、點兩下＝忘了（卡片上寫「1下記得　2下忘了」）
 
 眼鏡端跑的就是 halo_app/assets/frame_app.lua（之後真的會傳到眼鏡上的同一支）。
 手機端用 Python 寫，但用的是官方 brilliant_msg 的同一套訊息格式，
@@ -42,10 +46,12 @@ from brilliant_msg import (
 from halo_emulator import EmulatorBrilliantMsg, HaloEmulator
 
 import ai
+import vocab
 
 HERE = Path(__file__).resolve().parent
 FRAME_APP = HERE / "halo_app" / "assets" / "frame_app.lua"
 OUT = HERE / "sim_output"
+VOCAB_PATH = HERE / "data" / "vocabulary.csv"   # 跟 TOEIC-Learning 同格式的單字庫
 
 # 訊息代碼：要跟 frame_app.lua 一致
 TEXT_MSG = 0x0A        # 手機 → 眼鏡：純文字（這裡只拿來清畫面）
@@ -58,8 +64,9 @@ PAGE_INFO_MSG = 0x21   # 手機 → 眼鏡：頁碼
 BATTERY_MSG = 0x0C     # 眼鏡 → 手機：電量
 HEAD_MSG = 0x13        # 眼鏡 → 手機：1=低頭、2=抬頭
 
-# 鏡片文字排版：圓形、置中、用 macOS 內建的黑體（支援繁體中文）
-FONT = "/System/Library/Fonts/STHeiti Medium.ttc"
+# 鏡片文字排版：圓形、置中。
+# 用 Arial Unicode：中文和 KK 音標（ə ɔ ɛ ʃ…）都有；黑體缺音標符號
+FONT = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
 LAYOUT = CircularTextLayout(width=256, height=232, font_size=22, circle_margin=10, font_family=FONT)
 
 IDLE_SECONDS = 20      # 多久沒操作就進待機畫面
@@ -122,13 +129,16 @@ def make_pages(text: str) -> list:
 # ---------------------------------------------------------------- 手機 App
 
 class PhoneApp:
-    def __init__(self, emu: HaloEmulator, use_real_ai: bool) -> None:
+    def __init__(self, emu: HaloEmulator, use_real_ai: bool, vocab_path: Path = VOCAB_PATH) -> None:
         self.emu = emu
         self.frame = EmulatorBrilliantMsg(emu)
         self.ask = ai.ask_claude if use_real_ai else ai.ask_fake
         self.mode = ai.MODES[0]
+        self.vocab = vocab.VocabStore(vocab_path)
 
-        self.history: list[str] = []   # 問過的答案（新的在最後）
+        # 問過的答案（新的在最後）。每個答案是幾段文字，每段從新的一頁開始
+        # （學單字：第一段是翻譯、第二段是單字卡）
+        self.history: list[list[str]] = []
         self.hist_idx = -1             # 目前看的是第幾個答案
         self.pages: list = []          # 目前答案切好的頁面
         self.page_idx = 0              # 目前在第幾頁
@@ -139,6 +149,12 @@ class PhoneApp:
         self.last_activity = time.monotonic()
         self.idle_minute = ""
         self.battery: int | None = None
+
+        # 單字複習（None ＝ 沒在複習）
+        self.review: list[dict] | None = None
+        self.review_idx = 0
+        self.review_flipped = False
+        self.review_score = [0, 0]     # 記得、忘了
 
         self.events: asyncio.Queue = asyncio.Queue()
 
@@ -151,11 +167,11 @@ class PhoneApp:
             await self.frame.send_message(TEXT_PAGE_MSG, sprite.pack())
         await self.frame.send_message(PAGE_INFO_MSG, TxCode(value=(number << 4) | total).pack())
 
-    async def show(self, text: str) -> None:
-        """顯示一段短訊息（不是答案），只顯示第一頁"""
+    async def show(self, text: str, number: int = 1, total: int = 1) -> None:
+        """顯示一段短訊息（不是答案），只顯示第一頁；number/total 會顯示在底下"""
         pages = make_pages(text or " ")
         if pages:
-            await self.send_page(pages[0], 1, 1)
+            await self.send_page(pages[0], number, min(total, 15))
         else:
             await self.clear()
 
@@ -171,7 +187,7 @@ class PhoneApp:
     async def open_answer(self, index: int) -> None:
         """切到歷史裡的第 index 個答案，從第一頁開始看"""
         self.hist_idx = index
-        self.pages = make_pages(self.history[index])
+        self.pages = [p for part in self.history[index] for p in make_pages(part)]
         self.page_idx = 0
         await self.show_answer_page()
 
@@ -218,6 +234,9 @@ class PhoneApp:
     # ---- 眼鏡按鈕 ----
 
     async def on_click(self, click: ClickType) -> None:
+        if self.review is not None:  # 複習中按按鈕：結束複習，照常處理按鈕
+            self.review = None
+            print("⏹ 結束複習")
         if click == ClickType.SINGLE:
             await self.capture_and_ask()
         elif click == ClickType.DOUBLE:
@@ -247,9 +266,19 @@ class PhoneApp:
             await self.show("AI 出錯了，請再試一次")
             return
 
-        self.history.append(answer)
+        if isinstance(answer, dict):  # 學單字：翻譯 + 單字卡
+            parts = [answer["translation"]]
+            card = answer.get("word")
+            if card:
+                added = self.vocab.add(card)
+                parts.append(vocab.card_new(card, added))
+                print(f"📒 {card['word']} {'存進單字庫' if added else '已經在單字庫'}")
+        else:
+            parts = [answer]
+
+        self.history.append(parts)
         await self.open_answer(len(self.history) - 1)
-        print(f"🤖 AI：{answer}（{len(self.pages)} 頁）")
+        print(f"🤖 AI：{' / '.join(parts)}（{len(self.pages)} 頁）")
 
     async def toggle_answer(self) -> None:
         if self.answer_visible:
@@ -271,7 +300,13 @@ class PhoneApp:
 
     # ---- 點鏡腳：翻頁、看歷史 ----
 
-    async def on_tap(self, taps: int) -> None:
+    async def on_tap(self, taps: int, was_idle: bool = False) -> None:
+        if self.review is not None:
+            await self.review_tap(taps)
+            return
+        if was_idle and self.vocab.due():  # 待機畫面點鏡腳：開始複習單字
+            await self.start_review()
+            return
         if not self.history:
             return
         if taps == 1:  # 下一頁（最後一頁再點回第一頁）
@@ -288,6 +323,8 @@ class PhoneApp:
     # ---- 頭部手勢 ----
 
     async def on_head(self, gesture: int) -> None:
+        if self.review is not None:  # 複習中不理會抬頭低頭
+            return
         if gesture == 1 and self.answer_visible:  # 低頭：先藏起來
             self.hidden_by_head = True
             self.answer_visible = False
@@ -298,18 +335,63 @@ class PhoneApp:
             await self.show_answer_page()
             print("⬆️ 抬頭，答案再出現")
 
+    # ---- 單字複習（走路複習）----
+
+    async def start_review(self) -> None:
+        self.review = self.vocab.due()
+        self.review_idx = 0
+        self.review_flipped = False
+        self.review_score = [0, 0]
+        print(f"📖 開始複習 {len(self.review)} 個字")
+        await self.show_review_card()
+
+    async def show_review_card(self) -> None:
+        row = self.review[self.review_idx]
+        text = vocab.card_back(row) if self.review_flipped else vocab.card_front(row)
+        await self.show(text, self.review_idx + 1, len(self.review))
+
+    async def review_tap(self, taps: int) -> None:
+        if not self.review_flipped:  # 正面：點一下翻面
+            self.review_flipped = True
+            await self.show_review_card()
+            return
+        if taps not in (1, 2):
+            return
+        remembered = taps == 1  # 點一下＝記得、點兩下＝忘了
+        row = self.review[self.review_idx]
+        self.vocab.review(row, remembered)
+        self.review_score[0 if remembered else 1] += 1
+        print(f"   {row['word']}：{'記得' if remembered else '忘了'} → 下次 {row['next_review']}")
+
+        self.review_idx += 1
+        self.review_flipped = False
+        if self.review_idx < len(self.review):
+            await self.show_review_card()
+        else:
+            self.review = None
+            ok, miss = self.review_score
+            print(f"✅ 複習完成：記得 {ok}、忘了 {miss}")
+            await self.show(f"複習完成\n記得 {ok}　忘了 {miss}")
+
     # ---- 待機畫面 ----
 
     async def show_idle(self) -> None:
         now = time.strftime("%H:%M")
-        battery = f"電量 {self.battery}%" if self.battery is not None else ""
-        await self.show(f"{now}\n{ai.MODE_LABELS[self.mode]}\n{battery}")
+        lines = [now, ai.MODE_LABELS[self.mode]]
+        if self.battery is not None:
+            lines.append(f"電量 {self.battery}%")
+        due = len(self.vocab.due())
+        if due:
+            lines += [f"待複習 {due} 字", "點鏡腳開始"]
+        await self.show("\n".join(lines))
         self.idle_minute = now
         self.answer_visible = False
 
     async def idle_watch(self) -> None:
         while True:
             await asyncio.sleep(1)
+            if self.review is not None:
+                continue  # 複習中不要跳回待機畫面
             if not self.idle and time.monotonic() - self.last_activity > IDLE_SECONDS:
                 self.idle = True
                 print("💤 進入待機畫面")
@@ -323,31 +405,63 @@ class PhoneApp:
         asyncio.ensure_future(self.idle_watch())
         while True:
             kind, value = await self.events.get()
+            was_idle = self.idle
             self.last_activity = time.monotonic()
             self.idle = False
             if kind == "click":
                 await self.on_click(value)
             elif kind == "tap":
-                await self.on_tap(value)
+                await self.on_tap(value, was_idle)
             elif kind == "head":
                 await self.on_head(value)
 
 
 # ---------------------------------------------------------------- 自動測試
 
+TEST_VOCAB = OUT / "test_vocabulary.csv"
+
+
+def seed_test_vocab() -> None:
+    """--test 用的單字庫：先放兩個「今天到期」的字，才測得到複習流程"""
+    if TEST_VOCAB.exists():
+        TEST_VOCAB.unlink()
+    store = vocab.VocabStore(TEST_VOCAB)
+    for card in [
+        {"word": "deadline", "phonetic": "[ˋdɛdˏlaɪn]", "part_of_speech": "n.",
+         "meaning": "截止期限", "collocation": "meet the deadline",
+         "example": "We need to meet the deadline, or the client will be upset."},
+        {"word": "schedule", "phonetic": "[ˋskɛdʒʊl]", "part_of_speech": "n./v.",
+         "meaning": "時間表；安排", "collocation": "ahead of schedule",
+         "example": "The project is ahead of schedule."},
+    ]:
+        store.add(card, source="test")
+    for row in store.rows:
+        row["next_review"] = vocab.today().isoformat()
+    store.save()
+
+
 async def self_test(app: PhoneApp, stop: threading.Event) -> None:
     """--test：自動操作一輪，每一步存截圖"""
     global IDLE_SECONDS
     emu = app.emu
+    tap = emu.inject_imu_tap
+
+    def long_twice() -> None:
+        emu.inject_button_long()
+        emu.inject_button_long()
+
     steps = [
         ("01_ready", None, 0.5),
         ("02_answer_p1", emu.inject_button_single, 3.0),
-        ("03_answer_p2", lambda: emu.inject_imu_tap("single"), 1.0),
+        ("03_answer_p2", lambda: tap("single"), 1.0),
         ("04_mode_translate", emu.inject_button_long, 1.0),
         ("05_chinese_answer", emu.inject_button_single, 3.0),
-        ("06_older_answer", lambda: emu.inject_imu_tap("double"), 1.0),
+        ("06_older_answer", lambda: tap("double"), 1.0),
         ("07_head_down", lambda: emu.set_imu_direction(-40, 0, 0), 1.0),
         ("08_head_up", lambda: emu.set_imu_direction(0, 0, 0), 1.0),
+        ("09_mode_learn", long_twice, 1.5),           # 翻譯 → 中文描述 → 學單字
+        ("10_learn_translation", emu.inject_button_single, 3.0),
+        ("11_learn_card", lambda: tap("single"), 1.0),
     ]
     for name, action, wait in steps:
         if action:
@@ -357,7 +471,24 @@ async def self_test(app: PhoneApp, stop: threading.Event) -> None:
 
     IDLE_SECONDS = 2  # 測試時縮短等待
     await asyncio.sleep(4)
-    snapshot(emu, "09_idle")
+    snapshot(emu, "12_idle_review")
+
+    review_steps = [
+        ("13_review_front", "single"),
+        ("14_review_back", "single"),
+        ("15_review_next", "single"),   # 記得 → 下一個字
+        ("16_review_back2", "single"),
+        ("17_review_done", "double"),   # 忘了 → 複習完成
+    ]
+    for name, kind in review_steps:
+        tap(kind)
+        await asyncio.sleep(1.0)
+        snapshot(emu, name)
+
+    print("📒 測試後的單字庫：")
+    for row in vocab.VocabStore(TEST_VOCAB).rows:
+        print(f"   {row['word']:<10} source={row['source']:<7} count={row['review_count']} "
+              f"next={row['next_review']} reading={row['reading_mastery']} listening={row['listening_mastery']}")
     print("🧪 測試完成，截圖在 sim_output/")
     stop.set()
 
@@ -429,8 +560,11 @@ def main() -> None:
 
     stop = threading.Event()
 
+    if test_mode:
+        seed_test_vocab()
+
     async def phone_main() -> None:
-        app = PhoneApp(emu, real_ai)
+        app = PhoneApp(emu, real_ai, TEST_VOCAB if test_mode else VOCAB_PATH)
         await app.start()
         print(__doc__.split("眼鏡端跑的")[0].split("操作", 1)[1])  # 印出操作說明
         if real_ai:

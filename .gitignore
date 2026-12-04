@@ -13,3 +13,6 @@ sim_output/
 
 # 金鑰（不要上傳）
 .env
+
+# 個人單字庫（學習紀錄，要同步到 TOEIC-Learning 時再手動合併）
+data/

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:brilliant_msg/rx/click.dart';
@@ -8,11 +9,13 @@ import 'package:brilliant_msg/tx/plain_text.dart';
 import 'package:brilliant_msg/tx/text_page.dart';
 import 'package:flutter/material.dart';
 import 'package:logging/logging.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:simple_brilliant_app/brilliant_vision_app.dart';
 import 'package:simple_brilliant_app/simple_brilliant_app.dart';
 
 import 'ai_service.dart';
 import 'lens_text.dart';
+import 'vocab_store.dart';
 
 // 「拍照 → 問 AI → 在鏡片顯示結果」
 // 以官方範本 simple_brilliant_app/template/brilliant_vision_app 為基礎改寫，
@@ -22,7 +25,9 @@ import 'lens_text.dart';
 //   眼鏡按鈕  按一下 → 拍照問 AI ／ 按兩下 → 隱藏、再顯示 ／ 長按 → 切換模式
 //   點鏡腳    點一下 → 下一頁 ／ 點兩下 → 較早的答案 ／ 點三下 → 較新的答案
 //   頭部      低頭 → 暫時隱藏答案 ／ 抬頭 → 答案再出現
-//   閒置 20 秒 → 待機畫面（時間、模式、電量）
+//   閒置 20 秒 → 待機畫面（時間、模式、電量、待複習單字數）
+//   學單字    「學單字」模式拍照 → 翻譯＋單字卡，自動存進單字庫（App 文件夾的 vocabulary.csv）
+//             待機時點鏡腳開始複習：點一下翻面 → 點一下記得／點兩下忘了
 
 void main() => runApp(const MainApp());
 
@@ -53,13 +58,25 @@ class MainAppState extends State<MainApp>
   bool _processing = false; // 處理中就不接受新的拍照
   String _mode = AiService.modes.first; // 目前模式（長按切換）
 
-  final List<String> _history = []; // 問過的答案（新的在最後）
+  /// 問過的答案（新的在最後）。每個答案是幾段文字，每段從新的一頁開始
+  /// （學單字：第一段是翻譯、第二段是單字卡）
+  final List<List<String>> _history = [];
   int _histIdx = -1; // 目前看的是第幾個答案
   List<PageData> _pages = []; // 目前答案切好的頁面
   int _pageIdx = 0; // 目前在第幾頁
 
   bool _answerVisible = false; // 鏡片上現在有沒有顯示答案
   bool _hiddenByHead = false; // 是不是因為低頭才隱藏的
+
+  VocabStore? _vocab; // 單字庫（跟 TOEIC-Learning 同格式）
+  bool _idle = false; // 現在是不是待機畫面
+
+  // 單字複習（null ＝ 沒在複習）
+  List<Map<String, String>>? _review;
+  int _reviewIdx = 0;
+  bool _reviewFlipped = false;
+  int _remembered = 0;
+  int _forgot = 0;
 
   Timer? _idleTimer; // 多久沒操作就進待機畫面
   Timer? _clockTimer; // 待機時每分鐘更新時間
@@ -74,7 +91,15 @@ class MainAppState extends State<MainApp>
   @override
   void initState() {
     super.initState();
+    _loadVocab();
     tryScanAndConnectAndStart(andRun: true); // 自動連線並啟動眼鏡端程式
+  }
+
+  Future<void> _loadVocab() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final store = VocabStore(File('${dir.path}/vocabulary.csv'));
+    await store.load();
+    setState(() => _vocab = store);
   }
 
   @override
@@ -93,8 +118,8 @@ class MainAppState extends State<MainApp>
 
     _tapSubs?.cancel();
     _tapSubs = RxTap().attach(frame!.dataResponse).listen((taps) {
-      _activity();
-      onTapGesture(taps);
+      final wasIdle = _activity();
+      onTapGesture(taps, wasIdle: wasIdle);
     });
     await frame!.sendMessage(tapSubsMsg, on);
 
@@ -136,10 +161,10 @@ class MainAppState extends State<MainApp>
   }
 
   /// 顯示一段短訊息（不是答案），只顯示第一頁
-  Future<void> show(String text) async {
+  Future<void> show(String text, {int number = 1, int total = 1}) async {
     final pages = await makePages(text);
     if (pages.isEmpty) return clear();
-    await sendPage(pages.first, 1, 1);
+    await sendPage(pages.first, number, total.clamp(1, 15));
   }
 
   /// 清空鏡片：傳一個空白純文字，眼鏡端 print_text 會先清畫面
@@ -157,7 +182,7 @@ class MainAppState extends State<MainApp>
   /// 切到歷史裡的第 index 個答案，從第一頁開始看
   Future<void> openAnswer(int index) async {
     _histIdx = index;
-    _pages = await makePages(_history[index]);
+    _pages = [for (final part in _history[index]) ...await makePages(part)];
     _pageIdx = 0;
     setState(() {});
     await showAnswerPage();
@@ -169,6 +194,9 @@ class MainAppState extends State<MainApp>
   @override
   Future<void> onClick(ClickType type) async {
     _activity();
+    if (_review != null) {
+      _review = null; // 複習中按按鈕：結束複習，照常處理按鈕
+    }
     switch (type) {
       case ClickType.single:
         startPipeline();
@@ -216,7 +244,13 @@ class MainAppState extends State<MainApp>
 
       final answer = await _ai.ask(jpeg, _mode);
 
-      _history.add(answer);
+      final parts = [answer.text];
+      final card = answer.word;
+      if (card != null && _vocab != null) {
+        final added = await _vocab!.add(card); // 學單字：存進單字庫
+        parts.add(cardNew(card, added));
+      }
+      _history.add(parts);
       await openAnswer(_history.length - 1);
     } catch (e) {
       _log.severe('處理照片失敗: $e');
@@ -229,7 +263,11 @@ class MainAppState extends State<MainApp>
 
   // ------------------------------------------------------------ 點鏡腳：翻頁、看歷史
 
-  Future<void> onTapGesture(int taps) async {
+  Future<void> onTapGesture(int taps, {bool wasIdle = false}) async {
+    if (_review != null) return reviewTap(taps);
+    if (wasIdle && (_vocab?.due().isNotEmpty ?? false)) {
+      return startReview(); // 待機畫面點鏡腳：開始複習單字
+    }
     if (_history.isEmpty) return;
     if (taps == 1) {
       // 下一頁（最後一頁再點回第一頁）
@@ -245,6 +283,7 @@ class MainAppState extends State<MainApp>
   // ------------------------------------------------------------ 頭部手勢
 
   Future<void> onHead(int gesture) async {
+    if (_review != null) return; // 複習中不理會抬頭低頭
     if (gesture == 1 && _answerVisible) {
       // 低頭：先藏起來
       _hiddenByHead = true;
@@ -257,38 +296,91 @@ class MainAppState extends State<MainApp>
     }
   }
 
+  // ------------------------------------------------------------ 單字複習（走路複習）
+
+  Future<void> startReview() async {
+    _review = _vocab!.due();
+    _reviewIdx = 0;
+    _reviewFlipped = false;
+    _remembered = 0;
+    _forgot = 0;
+    await showReviewCard();
+  }
+
+  Future<void> showReviewCard() async {
+    final row = _review![_reviewIdx];
+    await show(_reviewFlipped ? cardBack(row) : cardFront(row),
+        number: _reviewIdx + 1, total: _review!.length);
+  }
+
+  Future<void> reviewTap(int taps) async {
+    if (!_reviewFlipped) {
+      _reviewFlipped = true; // 正面：點一下翻面
+      return showReviewCard();
+    }
+    if (taps != 1 && taps != 2) return;
+    final remembered = taps == 1; // 點一下＝記得、點兩下＝忘了
+    await _vocab!.review(_review![_reviewIdx], remembered);
+    remembered ? _remembered++ : _forgot++;
+
+    _reviewIdx++;
+    _reviewFlipped = false;
+    if (_reviewIdx < _review!.length) {
+      await showReviewCard();
+    } else {
+      _review = null;
+      await show('複習完成\n記得 $_remembered　忘了 $_forgot');
+    }
+    setState(() {});
+  }
+
   // ------------------------------------------------------------ 待機畫面
 
-  /// 有任何操作就呼叫：重新計時，閒置太久就顯示待機畫面
-  void _activity() {
+  /// 有任何操作就呼叫：重新計時，閒置太久就顯示待機畫面。
+  /// 回傳「這次操作之前是不是待機畫面」
+  bool _activity() {
+    final wasIdle = _idle;
+    _idle = false;
     _clockTimer?.cancel();
     _idleTimer?.cancel();
     _idleTimer = Timer(idleAfter, () {
+      if (_review != null) return; // 複習中不要跳回待機畫面
+      _idle = true;
       showIdle();
       // 對齊下一分鐘再開始每分鐘更新
       final now = DateTime.now();
-      Timer(Duration(seconds: 60 - now.second), () {
+      // 存進 _clockTimer，有操作時才會一起被取消（不然舊的計時器會蓋掉答案）
+      _clockTimer = Timer(Duration(seconds: 60 - now.second), () {
         showIdle();
         _clockTimer = Timer.periodic(const Duration(minutes: 1), (_) => showIdle());
       });
     });
+    return wasIdle;
   }
 
   Future<void> showIdle() async {
-    if (_processing) return;
+    if (_processing || _review != null) return;
     final now = DateTime.now();
     final time = '${now.hour.toString().padLeft(2, '0')}:'
         '${now.minute.toString().padLeft(2, '0')}';
-    final battery = batteryLevel > 0 ? '電量 $batteryLevel%' : '';
+    final due = _vocab?.due().length ?? 0;
+    final lines = [
+      time,
+      AiService.modeLabels[_mode]!,
+      if (batteryLevel > 0) '電量 $batteryLevel%',
+      if (due > 0) ...['待複習 $due 字', '點鏡腳開始'],
+    ];
     _answerVisible = false;
-    await show('$time\n${AiService.modeLabels[_mode]}\n$battery');
+    await show(lines.join('\n'));
   }
 
   // ------------------------------------------------------------ 手機畫面
 
   @override
   Widget build(BuildContext context) {
-    final answer = _histIdx >= 0 ? _history[_histIdx] : '';
+    final answer = _histIdx >= 0 ? _history[_histIdx].join('\n\n') : '';
+    final vocabCount = _vocab?.rows.length ?? 0;
+    final dueCount = _vocab?.due().length ?? 0;
     return MaterialApp(
       title: 'Halo Vision',
       theme: ThemeData.dark(),
@@ -299,6 +391,8 @@ class MainAppState extends State<MainApp>
           padding: const EdgeInsets.all(16),
           children: [
             Text('模式：${AiService.modeLabels[_mode]}'),
+            Text('單字庫 $vocabCount 字・今天待複習 $dueCount 字',
+                style: const TextStyle(color: Colors.grey)),
             const SizedBox(height: 8),
             _image ?? const Text('按眼鏡按鈕拍照'),
             const Divider(),

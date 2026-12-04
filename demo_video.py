@@ -41,7 +41,6 @@ def build_steps(emu: HaloEmulator):
         ("開機：眼鏡連上手機，顯示目前模式", "", None, 2.5),
         ("按一下按鈕 → 拍照、問 AI", "按鈕 ×1", emu.inject_button_single, 4.5),
         ("答案太長自動分頁，點鏡腳翻到第 2 頁", "點鏡腳 ×1", lambda: tap("single"), 3.0),
-        ("再點一下，回到第 1 頁", "點鏡腳 ×1", lambda: tap("single"), 2.5),
         ("低頭（看路、看手機）→ 答案先藏起來", "低頭 ↓", lambda: emu.set_imu_direction(-40, 0, 0), 2.5),
         ("抬頭 → 答案再出現", "抬頭 ↑", lambda: emu.set_imu_direction(0, 0, 0), 2.5),
         ("按兩下按鈕 → 隱藏答案", "按鈕 ×2", emu.inject_button_double, 2.0),
@@ -51,9 +50,15 @@ def build_steps(emu: HaloEmulator):
         ("長按 → 切換模式：中文描述", "長按按鈕", emu.inject_button_long, 2.5),
         ("按一下 → 用中文描述眼前的東西", "按鈕 ×1", emu.inject_button_single, 4.5),
         ("點兩下鏡腳 → 看上一個答案（翻譯）", "點鏡腳 ×2", lambda: tap("double"), 3.0),
-        ("再點兩下 → 更早的答案（英文描述）", "點鏡腳 ×2", lambda: tap("double"), 3.0),
-        ("點三下鏡腳 → 回到較新的答案", "點鏡腳 ×3", lambda: tap("triple"), 3.0),
-        ("放著不動一陣子 → 待機畫面（時間、模式、電量）", "（閒置）", "idle", 6.0),
+        ("長按 → 切換模式：學單字", "長按按鈕", emu.inject_button_long, 2.5),
+        ("按一下 → 拍照翻譯，順便挑一個多益單字", "按鈕 ×1", emu.inject_button_single, 4.5),
+        ("點鏡腳 → 單字卡，已自動存進單字庫", "點鏡腳 ×1", lambda: tap("single"), 3.5),
+        ("放著不動 → 待機畫面：時間、模式、電量、今天待複習幾個字", "（閒置）", "idle", 6.0),
+        ("點鏡腳 → 開始複習：先看英文，想想意思", "點鏡腳 ×1", lambda: tap("single"), 3.0),
+        ("再點一下 → 翻面看答案", "點鏡腳 ×1", lambda: tap("single"), 3.5),
+        ("記得 → 點一下，3 天後再複習", "點鏡腳 ×1", lambda: tap("single"), 3.0),
+        ("翻面看答案", "點鏡腳 ×1", lambda: tap("single"), 3.5),
+        ("忘了 → 點兩下，明天再複習一次", "點鏡腳 ×2", lambda: tap("double"), 3.5),
     ]
 
 
@@ -133,12 +138,14 @@ def main() -> None:
     emu = HaloEmulator()
     emu.set_battery_level(76)
     sim_phone.IDLE_SECONDS = 999  # 示範途中先不要進待機
+    sim_phone.seed_test_vocab()
 
     ready = threading.Event()
     stop = threading.Event()
 
     async def phone_main() -> None:
-        app = sim_phone.PhoneApp(emu, use_real_ai=False)
+        # 示範用單字庫：先放兩個今天到期的字，才看得到複習流程
+        app = sim_phone.PhoneApp(emu, use_real_ai=False, vocab_path=sim_phone.TEST_VOCAB)
         await app.start()
         ready.set()
         await app.run()

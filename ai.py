@@ -1,6 +1,8 @@
 """
 ai.py — 「問 AI」的部分
 
+模式：英文描述 / 翻譯成中文 / 中文描述 / 學單字（翻譯＋挑一個多益單字存進單字庫）
+
 兩種來源：
 - 假資料（預設）：不花錢，用來測流程
 - 真的 Claude：sim_phone.py 加上 --real-ai 才會用，每次拍照都會花一點 API 費用
@@ -14,15 +16,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
+import json
 
-# 三種模式：長按眼鏡按鈕依序切換
-MODES = ["Describe", "Translate", "Chinese"]
+# 四種模式：長按眼鏡按鈕依序切換
+MODES = ["Describe", "Translate", "Chinese", "Learn"]
 
 # 切換時鏡片上顯示的名稱（鏡片現在能顯示中文了）
 MODE_LABELS = {
     "Describe": "英文描述 Describe",
     "Translate": "翻譯成中文",
     "Chinese": "中文描述",
+    "Learn": "學單字",
 }
 
 # 每種模式要 AI 做什麼
@@ -30,6 +35,15 @@ PROMPTS = {
     "Describe": "What is in front of me? Reply in English, at most 2 short sentences.",
     "Translate": "把照片裡看得到的文字翻譯成繁體中文。如果沒有文字，回答「沒有看到文字」。",
     "Chinese": "我眼前是什麼？用繁體中文回答，最多兩句。",
+    # 學單字：翻譯 + 挑一個多益常考字。回 JSON 才好存進單字庫
+    "Learn": (
+        "把照片裡的英文翻譯成繁體中文（最多兩句），再從裡面挑一個多益（TOEIC）常考的單字。"
+        "只回 JSON，不要其他文字，格式："
+        '{"translation": "中文翻譯", "word": {"word": "英文單字", "phonetic": "KK 音標", '
+        '"part_of_speech": "n./v./adj./adv.", "meaning": "中文意思", '
+        '"collocation": "常見搭配", "example": "美式英文例句"}}'
+        "。如果照片裡沒有英文，translation 回「沒有看到英文」，word 回 null。"
+    ),
 }
 
 SYSTEM = (
@@ -57,15 +71,49 @@ FAKE_ANSWERS = {
 }
 
 
-async def ask_fake(jpeg: bytes, mode: str) -> str:
-    """假資料：不花錢，只用來測流程"""
+# 學單字的假資料：每次拍照輪流給一張不同的單字卡
+_FAKE_LEARN = itertools.cycle([
+    {"translation": "出口在這邊。請小心月台間隙。",
+     "word": {"word": "platform", "phonetic": "[ˋplætˏfɔrm]", "part_of_speech": "n.",
+              "meaning": "月台；平台", "collocation": "on the platform",
+              "example": "The train to Boston leaves from platform 3."}},
+    {"translation": "會議延到下午三點，請準時出席。",
+     "word": {"word": "attend", "phonetic": "[əˋtɛnd]", "part_of_speech": "v.",
+              "meaning": "出席；參加", "collocation": "attend a meeting",
+              "example": "All managers must attend the meeting, even if they are busy."}},
+    {"translation": "本店營業時間：週一至週五，上午九點到下午六點。",
+     "word": {"word": "business hours", "phonetic": "[ˋbɪznɪs aʊrz]", "part_of_speech": "n.",
+              "meaning": "營業時間", "collocation": "during business hours",
+              "example": "Please call us during business hours."}},
+])
+
+
+async def ask_fake(jpeg: bytes, mode: str) -> str | dict:
+    """假資料：不花錢，只用來測流程。學單字模式回 dict，其他模式回文字"""
     await asyncio.sleep(1)  # 模擬網路等待
+    if mode == "Learn":
+        return next(_FAKE_LEARN)
     return FAKE_ANSWERS[mode]
+
+
+def parse_learn(text: str) -> dict:
+    """從 AI 的回覆裡挖出 JSON（AI 偶爾會多講一句話或加 ``` 包起來）"""
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        return {"translation": text.strip() or "沒有看到英文", "word": None}
+    try:
+        data = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return {"translation": text.strip(), "word": None}
+    word = data.get("word")
+    if not isinstance(word, dict) or not word.get("word"):
+        word = None
+    return {"translation": str(data.get("translation", "")).strip(), "word": word}
 
 
 # ---------------------------------------------------------------- 真的 Claude
 
-async def ask_claude(jpeg: bytes, mode: str) -> str:
+async def ask_claude(jpeg: bytes, mode: str) -> str | dict:
     """真的呼叫 Claude（會花錢）"""
     import anthropic  # 只有用到真 AI 才需要
 
@@ -91,9 +139,12 @@ async def ask_claude(jpeg: bytes, mode: str) -> str:
     )
 
     if response.stop_reason == "refusal":
-        return "Sorry, I can't help with that."
+        sorry = "Sorry, I can't help with that."
+        return {"translation": sorry, "word": None} if mode == "Learn" else sorry
 
     text = "".join(b.text for b in response.content if b.type == "text").strip()
     u = response.usage
     print(f"   （用量：輸入 {u.input_tokens} tokens、輸出 {u.output_tokens} tokens）")
+    if mode == "Learn":
+        return parse_learn(text)
     return text or "No answer"
