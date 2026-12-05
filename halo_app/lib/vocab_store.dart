@@ -118,6 +118,44 @@ class VocabStore {
   }
 }
 
+/// 聽說練習要先考哪個字（跟 vocab.py 的 drill_order 同一套規則）：
+/// 1. 今天（含以前）到期的字，越早到期越前面
+/// 2. 口說還沒評估過（N/A）的字
+/// 3. 口說熟練度低的字
+/// 同分時剛學到的字先考（趁熱練）
+List<Map<String, String>> drillOrder(List<Map<String, String>> rows, [DateTime? day]) {
+  final today = isoDate(day ?? taipeiToday());
+  List<Comparable> key(Map<String, String> r) {
+    final next = r['next_review'] ?? '';
+    final due = next.isNotEmpty && next.compareTo(today) <= 0;
+    final speaking = int.tryParse(r['speaking_mastery'] ?? '');
+    return [
+      due ? 0 : 1,
+      due ? next : '',
+      speaking == null ? 0 : 1,
+      speaking ?? 0,
+      _invert(r['first_learned'] ?? ''),
+      -(int.tryParse(r['id'] ?? '') ?? 0),
+    ];
+  }
+
+  final keyed = [for (var i = 0; i < rows.length; i++) (key(rows[i]), i, rows[i])];
+  keyed.sort((a, b) {
+    for (var k = 0; k < a.$1.length; k++) {
+      final c = a.$1[k].compareTo(b.$1[k]);
+      if (c != 0) return c;
+    }
+    return a.$2.compareTo(b.$2); // 穩定排序
+  });
+  return [for (final k in keyed) k.$3];
+}
+
+/// 日期越新排越前面：把 yyyy-mm-dd 轉成負的天數
+int _invert(String iso) {
+  final d = DateTime.tryParse(iso);
+  return d == null ? 0 : -d.toUtc().difference(DateTime.utc(2000)).inDays;
+}
+
 String cardFront(Map<String, String> row) => '${row['word']}\n\n點一下看意思';
 
 String cardBack(Map<String, String> row) => [

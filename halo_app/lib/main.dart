@@ -84,6 +84,8 @@ class MainAppState extends State<MainApp>
 
   // 聽說練習
   final _speaking = SpeakingService();
+  /// iOS 內建語音合成（AppDelegate.swift）：把題目念成 8 kHz 16-bit PCM，傳到眼鏡喇叭
+  static const _tts = MethodChannel('halo/tts');
   Drill? _drill;
   bool _drillBusy = false; // 正在播題目
   bool _recording = false; // 正在錄你的回答
@@ -349,9 +351,12 @@ class MainAppState extends State<MainApp>
     if (frame == null) return;
     _drillBusy = true;
     try {
-      final drill = _speaking.nextDrill();
+      final drill = _speaking.nextDrill(_vocab?.rows ?? const []);
       _drill = drill;
-      final pcm = (await rootBundle.load(drill.audioAsset)).buffer.asUint8List();
+      final asset = drill.audioAsset;
+      final pcm = asset != null
+          ? (await rootBundle.load(asset)).buffer.asUint8List()
+          : await _tts.invokeMethod<Uint8List>('pcm', {'text': drill.question}) ?? Uint8List(0);
 
       // 規範：作答前不顯示題目文字，只說「聽題目」
       await show('聽題目…\n（骨傳導播放）');

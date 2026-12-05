@@ -102,6 +102,25 @@ class VocabStore:
         self.save()
 
 
+def drill_order(rows: list[dict], day: dt.date | None = None) -> list[dict]:
+    """聽說練習要先考哪個字：
+    1. 今天（含以前）到期的字，越早到期越前面
+    2. 口說還沒評估過（N/A）的字
+    3. 口說熟練度低的字
+    同分時剛學到的字先考（趁熱練）"""
+    day_s = (day or today()).isoformat()
+
+    def key(r: dict):
+        due = bool(r["next_review"]) and r["next_review"] <= day_s
+        speaking = r.get("speaking_mastery", "N/A")
+        learned = dt.date.fromisoformat(r["first_learned"]).toordinal() if r.get("first_learned") else 0
+        rid = int(r["id"]) if str(r.get("id", "")).isdigit() else 0
+        return (0 if due else 1, r["next_review"] if due else "",
+                0 if not speaking.isdigit() else 1, _level(speaking), -learned, -rid)
+
+    return sorted(rows, key=key)
+
+
 def card_front(row: dict) -> str:
     return f"{row['word']}\n\n點一下看意思"
 

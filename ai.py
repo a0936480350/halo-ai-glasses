@@ -19,6 +19,8 @@ import base64
 import itertools
 import json
 
+import vocab
+
 # 五種模式：長按眼鏡按鈕依序切換
 MODES = ["Describe", "Translate", "Chinese", "Learn", "Speak"]
 
@@ -193,11 +195,81 @@ DRILLS = [
     },
 ]
 _drill_cycle = itertools.cycle(DRILLS)
+_PREWRITTEN = {d["word"]: d for d in DRILLS}
 
 
-def next_drill(known_words: set[str] | None = None) -> dict:
-    """出下一題。之後接真的 AI：用單字庫裡今天到期的字現場出題"""
-    return next(_drill_cycle)
+def drill_from_row(row: dict) -> dict:
+    """單字庫裡的字、沒有寫好的題目時：用固定句型出題（不花錢）。
+    假資料的「你的回答」用單字庫裡的例句，所以這題會答對"""
+    word = row["word"]
+    explanation = "用法正確。"
+    if row.get("collocation"):
+        explanation += f"\n常見搭配\n{row['collocation']}"
+    answer = row.get("example") or f"I learned the word {word} today."
+    return {
+        "question": f"Use the word {word} in a sentence.",
+        "word": word,
+        "fake_answer": answer,
+        "fake_check": {"understood": True, "correct": True, "corrected": answer,
+                       "explanation": explanation, "category": "", "related_grammar": ""},
+    }
+
+
+def pick_drill_word(rows: list[dict], last_word: str | None = None) -> dict | None:
+    """照 vocab.drill_order 挑字；剛考過的字不要連續考"""
+    order = vocab.drill_order(rows)
+    for row in order:
+        if row["word"].lower() != (last_word or "").lower():
+            return row
+    return order[0] if order else None
+
+
+def next_drill(rows: list[dict] | None = None, last_word: str | None = None) -> dict:
+    """出下一題：用單字庫挑字（到期的、口說還沒練過的優先）。
+    單字庫是空的就輪流出寫好的題目"""
+    row = pick_drill_word(rows or [], last_word)
+    if row is None:
+        return dict(next(_drill_cycle))
+    return dict(_PREWRITTEN.get(row["word"].lower()) or drill_from_row(row))
+
+
+async def make_drill_fake(rows: list[dict], last_word: str | None = None) -> dict:
+    return next_drill(rows, last_word)
+
+
+DRILL_PROMPT = """你是多益（TOEIC）口說老師。請用下面這個單字出一題英文口說題：
+像多益聽力 Part 2 那樣的一句話問題（15 個字以內、美式英文、職場或日常情境），
+讓學生自然會在回答裡用到這個字。只回 JSON，不要其他文字：
+{{"question": "英文問題"}}
+
+單字：{word}（{part_of_speech} {meaning}）
+例句：{example}"""
+
+
+async def make_drill_claude(rows: list[dict], last_word: str | None = None) -> dict:
+    """真的請 Claude 用挑到的字出題（只傳文字，很便宜）。單字庫空的就用寫好的題目"""
+    row = pick_drill_word(rows, last_word)
+    if row is None:
+        return dict(next(_drill_cycle))
+    import anthropic
+
+    client = anthropic.AsyncAnthropic()
+    response = await client.beta.messages.create(
+        model=MODEL,
+        max_tokens=1000,
+        output_config={"effort": "low"},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        messages=[{"role": "user", "content": DRILL_PROMPT.format(**{
+            k: row.get(k, "") for k in ("word", "part_of_speech", "meaning", "example")})}],
+    )
+    text = "".join(b.text for b in response.content if b.type == "text")
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        question = json.loads(text[start:end + 1])["question"]
+    except (ValueError, KeyError, json.JSONDecodeError):
+        return drill_from_row(row)  # 出題失敗就用固定句型
+    return {"question": question, "word": row["word"], "fake_answer": "", "fake_check": None}
 
 
 async def transcribe_fake(pcm: bytes, drill: dict) -> str:

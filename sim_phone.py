@@ -150,6 +150,9 @@ class PhoneApp:
         self.ask = ai.ask_claude if use_real_ai else ai.ask_fake
         self.transcribe = ai.transcribe_real if use_real_ai else ai.transcribe_fake
         self.check = ai.check_claude if use_real_ai else ai.check_fake
+        self.make_drill = ai.make_drill_claude if use_real_ai else ai.make_drill_fake
+        self.last_drill_word: str | None = None  # 剛考過的字不要連續考
+        self.learner_spoke = asyncio.Event()     # 模擬器專用：模擬的你已經說完（給 --test 用）
         self.mode = ai.MODES[0]
         self.vocab = vocab.VocabStore(vocab_path)
         self.errors = errorlog.ErrorLog(errors_path)
@@ -371,10 +374,12 @@ class PhoneApp:
 
     async def start_drill(self) -> None:
         self.drill_busy = True
+        self.learner_spoke.clear()
         try:
-            self.drill = ai.next_drill({r["word"] for r in self.vocab.rows})
+            self.drill = await self.make_drill(self.vocab.rows, self.last_drill_word)
+            self.last_drill_word = self.drill["word"]
             question = self.drill["question"]
-            print(f"🎧 出題：{question}")
+            print(f"🎧 出題（{self.drill['word']}）：{question}")
             pcm = await asyncio.to_thread(speech.tts_pcm, question)
 
             # 規範：作答前不顯示題目文字，只說「聽題目」
@@ -387,7 +392,8 @@ class PhoneApp:
             await self.frame.send_message(REC_START_MSG, TxCode(value=1).pack())
             self.recording = True
             self.rec_timer = asyncio.ensure_future(self._auto_stop())
-            asyncio.ensure_future(self.simulate_learner(self.drill["fake_answer"]))
+            if self.drill.get("fake_answer"):  # 真 AI 出的題沒有寫好的回答，模擬器就不代替你說
+                asyncio.ensure_future(self.simulate_learner(self.drill["fake_answer"]))
         finally:
             self.drill_busy = False
 
@@ -405,6 +411,8 @@ class PhoneApp:
         if self.play_audio:
             speech.play_local(path)
         self.emu.inject_microphone_data(pcm)
+        await asyncio.sleep(speech.duration(pcm) + 0.5)  # 眼鏡照實際時間把聲音傳回來
+        self.learner_spoke.set()
 
     async def _auto_stop(self) -> None:
         await asyncio.sleep(ANSWER_TIMEOUT)
@@ -643,21 +651,25 @@ async def self_test(app: PhoneApp, stop: threading.Event) -> None:
 
     IDLE_SECONDS = 999  # 後面不要再跳待機畫面
 
-    # 聽說練習：第 1 題答錯（記進錯誤庫）、第 2 題答對
+    # 聽說練習（從單字庫挑字）：第 1 題 platform 剛學到、口說沒練過 → 寫好的題目，答錯記進錯誤庫；
+    # 第 2 題 schedule 沒有寫好的題目 → 固定句型現場出題，答對
     speak_steps = [
         ("18_speak_mode", emu.inject_button_long, 1.0),        # 學單字 → 聽說練習
         ("19_speak_listen", emu.inject_button_single, 1.5),    # 播題目中
-        ("20_speak_answer", None, 5.0),                        # 換你回答（模擬你說話）
+        ("20_speak_answer", "learner", 0.5),                   # 換你回答（等模擬的你說完）
         ("21_speak_question", emu.inject_button_single, 2.5),  # 說完 → 批改 → 題目
         ("22_speak_said", lambda: tap("single"), 1.0),
         ("23_speak_better", lambda: tap("single"), 1.0),
         ("24_speak_explain", lambda: tap("single"), 1.0),
-        ("25_speak2_answer", emu.inject_button_single, 7.0),   # 第 2 題：聽完、回答中
+        ("25_speak2_listen", emu.inject_button_single, 1.5),   # 第 2 題
+        ("25b_speak2_answer", "learner", 0.5),                 # 聽完、回答完
         ("26_speak2_question", emu.inject_button_single, 2.5),
         ("27_speak2_good", lambda: (tap("single"), tap("single")), 1.5),
     ]
     for name, action, wait in speak_steps:
-        if action:
+        if action == "learner":
+            await asyncio.wait_for(app.learner_spoke.wait(), timeout=20)
+        elif action:
             action()
         await asyncio.sleep(wait)
         snapshot(emu, name)

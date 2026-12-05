@@ -63,7 +63,7 @@ def build_steps(emu: HaloEmulator):
         ("翻面看答案", "點鏡腳 ×1", lambda: tap("single"), 3.5),
         ("忘了 → 點兩下，明天再複習一次", "點鏡腳 ×2", lambda: tap("double"), 3.5),
         ("長按 → 切換模式：聽說練習", "長按按鈕", emu.inject_button_long, 2.5),
-        ("按一下 → 骨傳導播一題英文（作答前不顯示題目）", "按鈕 ×1", emu.inject_button_single, 3.5),
+        ("按一下 → 從單字庫挑字出題，骨傳導播出來（作答前不顯示題目）", "按鈕 ×1", emu.inject_button_single, 3.5),
         ("換你用英文回答（模擬器用電腦語音代替你說）", "（說話中）", None, 4.5),
         ("說完按一下 → AI 批改，先看題目", "按鈕 ×1", emu.inject_button_single, 3.5),
         ("點鏡腳 → 你剛剛說的", "點鏡腳 ×1", lambda: tap("single"), 3.0),

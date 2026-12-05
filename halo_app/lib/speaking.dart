@@ -13,7 +13,7 @@ import 'vocab_store.dart';
 class Drill {
   final String question;
   final String word;
-  final String audioAsset; // 8 kHz 16-bit PCM
+  final String? audioAsset; // 8 kHz 16-bit PCM；null = 手機現場把題目念成語音
   final String fakeAnswer;
   final CheckResult fakeCheck;
 
@@ -70,11 +70,49 @@ const drills = [
   ),
 ];
 
+/// 單字庫裡的字、沒有寫好的題目時：用固定句型出題（跟 ai.py 的 drill_from_row 相同）。
+/// 假資料的「你的回答」用單字庫裡的例句，所以這題會答對
+Drill drillFromRow(Map<String, String> row) {
+  final word = row['word'] ?? '';
+  final collocation = row['collocation'] ?? '';
+  final example = row['example'] ?? '';
+  final answer = example.isNotEmpty ? example : 'I learned the word $word today.';
+  return Drill(
+    'Use the word $word in a sentence.', word, null, answer,
+    CheckResult(
+      understood: true, correct: true, corrected: answer,
+      explanation: collocation.isEmpty ? '用法正確。' : '用法正確。\n常見搭配\n$collocation',
+    ),
+  );
+}
+
+/// 照 drillOrder 挑字；剛考過的字不要連續考
+Map<String, String>? pickDrillWord(List<Map<String, String>> rows, [String? lastWord]) {
+  final order = drillOrder(rows);
+  for (final row in order) {
+    if ((row['word'] ?? '').toLowerCase() != (lastWord ?? '').toLowerCase()) return row;
+  }
+  return order.isEmpty ? null : order.first;
+}
+
 class SpeakingService {
   int _next = 0;
+  String? _lastWord;
 
-  /// 出下一題。之後接真的 AI：用單字庫裡今天到期的字現場出題
-  Drill nextDrill() => drills[_next++ % drills.length];
+  /// 出下一題：用單字庫挑字（到期的、口說還沒練過的優先）。
+  /// 有寫好的題目（含錄好的聲音）就用寫好的；單字庫是空的就輪流出寫好的題目
+  Drill nextDrill([List<Map<String, String>> rows = const []]) {
+    final row = pickDrillWord(rows, _lastWord);
+    final Drill drill;
+    if (row == null) {
+      drill = drills[_next++ % drills.length];
+    } else {
+      final word = (row['word'] ?? '').toLowerCase();
+      drill = drills.firstWhere((d) => d.word == word, orElse: () => drillFromRow(row));
+    }
+    _lastWord = drill.word;
+    return drill;
+  }
 
   /// TODO: 換成 iOS 內建語音辨識
   Future<String> transcribe(List<int> pcm, Drill drill) async {

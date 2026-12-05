@@ -194,7 +194,7 @@ frame.HARDWARE_VERSION  -- "Frame" 或 Halo，官方範本用它分辨機型
 | 閒置 20 秒 | 待機畫面：時間、模式、電量、待複習單字數 |
 | 學單字模式按一下 | 翻譯＋單字卡，存進單字庫（同 TOEIC-Learning 格式） |
 | 待機時點鏡腳 | 複習到期單字：點一下翻面 → 一下記得 / 兩下忘了 |
-| 聽說練習模式按一下 | 骨傳導播題目 → 用英文回答 → 再按一下 → 批改；答錯記進錯誤庫 |
+| 聽說練習模式按一下 | 從單字庫挑字出題、骨傳導播題目 → 用英文回答 → 再按一下 → 批改；答錯記進錯誤庫 |
 
 ### 流程
 ```
@@ -237,6 +237,25 @@ cd ~/Developer/Halo && .venv/bin/python demo_video.py         # 錄示範影片 
 **手機端 Flutter → 只能先寫、先編譯**
 - 程式可以先寫好、`flutter analyze` 檢查
 - 藍牙連線要等實機
+- 編譯 iOS（不用簽章、不用眼鏡）：`cd halo_app && flutter build ios --simulator --debug`
+- 單元測試：`cd halo_app && flutter test`
+
+**聽說練習的題目語音（iOS 原生）**
+- Flutter 呼叫 channel `halo/tts` 的 `pcm`，`AppDelegate.swift` 用 `AVSpeechSynthesizer.write` 把題目念成聲音，
+  再用 `AVAudioConverter` 轉成眼鏡喇叭要的 **8 kHz 16-bit 單聲道 PCM**
+- 寫入回呼的最後一段 `frameLength == 0` 代表念完
+- 新版 Flutter 樣板用 `FlutterImplicitEngineDelegate`：channel 要在 `didInitializeImplicitFlutterEngine` 裡，
+  用 `engineBridge.pluginRegistry.registrar(forPlugin:)` 拿 messenger 註冊
+
+**單字庫 ⇄ TOEIC-Learning**
+```bash
+cd ~/Developer/Halo && .venv/bin/python sync_vocab.py ~/路徑/TOEIC-Learning          # 只列出會改什麼
+cd ~/Developer/Halo && .venv/bin/python sync_vocab.py ~/路徑/TOEIC-Learning --write  # 寫回兩邊，不會 commit
+```
+
+**測試踩坑：聽說練習的時序**
+- 模擬器的「你說話」＝電腦語音產生 → 灌進麥克風 → 眼鏡照實際時間傳回，加起來好幾秒
+- 自動測試如果用固定秒數再按「說完」，常常按太早、錄到 0 秒；改成等 `app.learner_spoke`（模擬的你說完）再按
 
 **官方範例**（很好的參考）
 `~/.pub-cache/hosted/pub.dev/simple_brilliant_app-9.1.2/example/` 裡有：
