@@ -5,6 +5,64 @@ local code = require('code.min')
 local plain_text = require('plain_text.min')
 local text_page = require('text_page.min')
 
+-- Colors for styled pages. The display palette is global: index 0 is
+-- transparent, so lines are 1-bit sprites drawn with palette_offset = color - 1.
+-- Keep in sync with PALETTE in lens.py and lensPalette in lens_text.dart.
+local PALETTE = {
+	{238, 241, 246}, -- 1 body text (white)
+	{138, 146, 162}, -- 2 secondary text (grey)
+	{64, 70, 84},    -- 3 dim (inactive page dots)
+	{74, 222, 128},  -- 4 correct (green)
+	{251, 146, 60},  -- 5 mistake (orange)
+	{250, 204, 21},  -- 6 highlight (yellow)
+	{96, 165, 250},  -- 7 theme: Describe (blue)
+	{45, 212, 191},  -- 8 theme: Translate (teal)
+	{167, 139, 250}, -- 9 theme: Chinese (violet)
+	{251, 191, 36},  -- 10 theme: Learn (amber)
+	{244, 114, 182}, -- 11 theme: Speak (pink)
+}
+local PALETTE_NAMES = {'WHITE', 'GREY', 'RED', 'PINK', 'DARKBROWN', 'BROWN', 'ORANGE',
+	'YELLOW', 'DARKGREEN', 'GREEN', 'LIGHTGREEN'}
+
+function set_palette()
+	for i, rgb in ipairs(PALETTE) do
+		pcall(frame.display.assign_color, PALETTE_NAMES[i], rgb[1], rgb[2], rgb[3])
+	end
+end
+
+-- Styled page header: 0xFE, width(u16), height(u16), num_lines(u8),
+-- then num_lines * [x(u16), y(u16), color(u8)]; then one sprite per line
+-- (sprites are parsed exactly like text_page sprites)
+function parse_styled_page(data, prev)
+	if string.byte(data, 1) == 0xFE then
+		local page = {num_lines = string.byte(data, 6), offsets = {}, sprites = {}}
+		for i = 0, page.num_lines - 1 do
+			local base = 7 + i * 5
+			page.offsets[i + 1] = {
+				x = string.byte(data, base) << 8 | string.byte(data, base + 1),
+				y = string.byte(data, base + 2) << 8 | string.byte(data, base + 3),
+				color = string.byte(data, base + 4),
+			}
+		end
+		return page
+	end
+	return text_page.parse_text_page(data, prev)
+end
+
+function draw_styled_page(page)
+	frame.display.clear(0x000000)
+	for i, spr in ipairs(page.sprites) do
+		local off = page.offsets[i]
+		if off then
+			local offset = math.max(0, math.min(15, off.color - 1))
+			frame.display.bitmap(off.x + 1, off.y + 1, spr.width, 2 ^ spr.bpp, offset, spr.pixel_data)
+		end
+	end
+	if frame.HARDWARE_VERSION == 'Frame' then
+		frame.display.show()
+	end
+end
+
 -- Phone to Frame flags
 CAPTURE_SETTINGS_MSG = 0x0d
 AUTO_EXP_SETTINGS_MSG = 0x0e
@@ -15,6 +73,7 @@ CLICK_SUBS_MSG = 0x11 -- Halo: phone asks to receive button clicks
 HEAD_SUBS_MSG = 0x14  -- phone asks to receive head up/down gestures
 TEXT_PAGE_MSG = 0x20  -- a page of text rendered as images (any language, fits the round lens)
 PAGE_INFO_MSG = 0x21  -- page number to show at the bottom: (page << 4) | total
+STYLED_PAGE_MSG = 0x22 -- like TEXT_PAGE_MSG, but every line has its own color (see lens.py)
 REC_START_MSG = 0x30  -- start recording the microphone and stream it to the phone
 REC_STOP_MSG = 0x31   -- stop recording (the last audio message is then sent)
 SPK_START_MSG = 0x40  -- get the speaker ready; the phone then streams PCM audio to it
@@ -43,6 +102,7 @@ parsers[CLICK_SUBS_MSG] = code.parse_code
 parsers[HEAD_SUBS_MSG] = code.parse_code
 parsers[TEXT_PAGE_MSG] = text_page.parse_text_page -- accumulates: header, then one sprite per line
 parsers[PAGE_INFO_MSG] = code.parse_code
+parsers[STYLED_PAGE_MSG] = parse_styled_page
 parsers[REC_START_MSG] = code.parse_code
 parsers[REC_STOP_MSG] = code.parse_code
 parsers[SPK_START_MSG] = code.parse_code
@@ -51,6 +111,7 @@ parsers[SPK_STOP_MSG] = code.parse_code
 -- parsers that build up one item from several messages get their previous state
 local accumulating = {}
 accumulating[TEXT_PAGE_MSG] = true
+accumulating[STYLED_PAGE_MSG] = true
 
 -- head gesture state
 local head_enabled = false
@@ -230,6 +291,13 @@ handlers[TEXT_PAGE_MSG] = function(page)
 	end
 end
 
+handlers[STYLED_PAGE_MSG] = function(page)
+	-- draw only when every line of the page has arrived
+	if text_page.is_complete(page) then
+		draw_styled_page(page)
+	end
+end
+
 handlers[PAGE_INFO_MSG] = function(parsed_data)
 	local page = parsed_data.value >> 4
 	local total = parsed_data.value & 0x0F
@@ -305,6 +373,7 @@ end
 
 -- Main app loop
 function app_loop()
+	set_palette()
 	clear_display()
 	local last_batt_update = 0
 	if frame.HARDWARE_VERSION ~= "Frame" then

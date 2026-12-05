@@ -26,7 +26,7 @@ MODES = ["Describe", "Translate", "Chinese", "Learn", "Speak"]
 
 # 切換時鏡片上顯示的名稱（鏡片現在能顯示中文了）
 MODE_LABELS = {
-    "Describe": "英文描述 Describe",
+    "Describe": "英文描述",
     "Translate": "翻譯成中文",
     "Chinese": "中文描述",
     "Learn": "學單字",
@@ -204,7 +204,7 @@ def drill_from_row(row: dict) -> dict:
     word = row["word"]
     explanation = "用法正確。"
     if row.get("collocation"):
-        explanation += f"\n常見搭配\n{row['collocation']}"
+        explanation += f"\n[sub]常見搭配\n[sub]{row['collocation']}"
     answer = row.get("example") or f"I learned the word {word} today."
     return {
         "question": f"Use the word {word} in a sentence.",

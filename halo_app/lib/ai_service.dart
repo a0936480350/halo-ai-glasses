@@ -23,7 +23,7 @@ class AiService {
 
   /// 切換模式時鏡片上顯示的名稱
   static const modeLabels = {
-    'Describe': '英文描述 Describe',
+    'Describe': '英文描述',
     'Translate': '翻譯成中文',
     'Chinese': '中文描述',
     'Learn': '學單字',

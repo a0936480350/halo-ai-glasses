@@ -156,23 +156,30 @@ int _invert(String iso) {
   return d == null ? 0 : -d.toUtc().difference(DateTime.utc(2000)).inDays;
 }
 
-String cardFront(Map<String, String> row) => '${row['word']}\n\n點一下看意思';
+String cardFront(Map<String, String> row) => '[label]複習\n[big]${row['word']}\n[hint]點一下看意思';
 
-String cardBack(Map<String, String> row) => [
-      row['word'],
-      '${row['phonetic'] ?? ''} ${row['part_of_speech'] ?? ''}'.trim(),
-      row['meaning'],
-      row['collocation'],
-      '1下記得　2下忘了',
-    ].whereType<String>().where((s) => s.isNotEmpty).join('\n');
+/// 樣式標記見 lens_text.dart：大字是單字、灰色是音標和搭配詞
+String cardBack(Map<String, String> row) {
+  final phonetic = '${row['phonetic'] ?? ''} ${row['part_of_speech'] ?? ''}'.trim();
+  return [
+    '[big]${row['word']}',
+    if (phonetic.isNotEmpty) '[sub]$phonetic',
+    row['meaning'] ?? '',
+    if ((row['collocation'] ?? '').isNotEmpty) '[sub]${row['collocation']}',
+    '[hint]1下記得　2下忘了',
+  ].where((s) => s.isNotEmpty).join('\n');
+}
 
-String cardNew(Map<String, String> card, bool added) => [
-      added ? '新單字' : '已在單字庫',
-      card['word'],
-      '${card['phonetic'] ?? ''} ${card['part_of_speech'] ?? ''}'.trim(),
-      card['meaning'],
-      card['collocation'],
-    ].whereType<String>().where((s) => s.isNotEmpty).join('\n');
+String cardNew(Map<String, String> card, bool added) {
+  final phonetic = '${card['phonetic'] ?? ''} ${card['part_of_speech'] ?? ''}'.trim();
+  return [
+    added ? '[label]新單字' : '[label]已在單字庫',
+    '[big]${card['word']}',
+    if (phonetic.isNotEmpty) '[sub]$phonetic',
+    card['meaning'] ?? '',
+    if ((card['collocation'] ?? '').isNotEmpty) '[sub]${card['collocation']}',
+  ].where((s) => s.isNotEmpty).join('\n');
+}
 
 // ---------------------------------------------------------------- CSV
 

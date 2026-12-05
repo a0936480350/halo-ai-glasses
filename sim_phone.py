@@ -45,14 +45,15 @@ import time
 from pathlib import Path
 
 from brilliant_msg import (
-    CircularTextLayout, ClickType, RxAudio, RxClick, RxPhoto, RxTap,
-    TxCaptureSettings, TxCode, TxPlainText, TxTextPage,
+    ClickType, RxAudio, RxClick, RxPhoto, RxTap,
+    TxCaptureSettings, TxCode, TxPlainText,
 )
 from halo_emulator import EmulatorBrilliantMsg, HaloEmulator
 
 import ai
 import errorlog
 import speech
+import lens
 import vocab
 
 HERE = Path(__file__).resolve().parent
@@ -68,7 +69,7 @@ TAP_SUBS_MSG = 0x10    # 手機 → 眼鏡：訂閱點鏡腳
 CLICK_SUBS_MSG = 0x11  # 手機 → 眼鏡：訂閱按鈕
 HEAD_SUBS_MSG = 0x14   # 手機 → 眼鏡：訂閱抬頭/低頭
 TEXT_PAGE_MSG = 0x20   # 手機 → 眼鏡：一頁文字（畫成圖片，中英文都行）
-PAGE_INFO_MSG = 0x21   # 手機 → 眼鏡：頁碼
+STYLED_PAGE_MSG = 0x22 # 手機 → 眼鏡：一頁文字，每行有自己的顏色（lens.py）
 BATTERY_MSG = 0x0C     # 眼鏡 → 手機：電量
 HEAD_MSG = 0x13        # 眼鏡 → 手機：1=低頭、2=抬頭
 REC_START_MSG = 0x30   # 手機 → 眼鏡：開始錄音（錄到的聲音用 0x05 / 0x06 傳回來）
@@ -78,66 +79,10 @@ SPK_STOP_MSG = 0x41    # 手機 → 眼鏡：關喇叭
 
 ANSWER_TIMEOUT = 12    # 錄音最長幾秒（忘了按也會自動停）
 
-# 鏡片文字排版：圓形、置中。
-# 用 Arial Unicode：中文和 KK 音標（ə ɔ ɛ ʃ…）都有；黑體缺音標符號
-FONT = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
-LAYOUT = CircularTextLayout(width=256, height=232, font_size=22, circle_margin=10, font_family=FONT)
-
 IDLE_SECONDS = 20      # 多久沒操作就進待機畫面
 
 
-# ---------------------------------------------------------------- 鏡片排版
-
-class _ShiftedCircle(CircularTextLayout):
-    """同一個圓，只是從比較下面的位置開始排字（用來把短文字放在正中間）"""
-
-    def __init__(self, offset: float) -> None:
-        super().__init__(LAYOUT.width, LAYOUT.height, LAYOUT.font_size,
-                         LAYOUT.circle_margin, LAYOUT.font_family)
-        self.offset = offset
-        self._font = LAYOUT.get_font()  # 共用字型，不用每次重新載入
-
-    @property
-    def start_y(self) -> float:
-        return super().start_y + self.offset
-
-
-def _one_centered_page(text: str):
-    """如果整段字一頁放得下，回傳「行數最少、最置中」的那種排法；放不下回傳 None。
-    官方排版固定從圓的最頂端開始，那裡很窄，短句會被切得很碎（例如「翻譯成中／文」）。"""
-    best, best_score = None, None
-    for offset in range(0, int(LAYOUT.radius * 2), 4):
-        tp = TxTextPage(_ShiftedCircle(offset), text)
-        page = tp.measure_next_page()
-        if page is None or tp.has_more_text:
-            continue
-        lines = page._lines  # 官方類別沒有公開這個欄位
-        middle = (lines[0].y_offset + lines[-1].y_offset + lines[-1].line_height) / 2
-        score = (len(lines), abs(middle - LAYOUT.center_y))
-        if best_score is None or score < best_score:
-            best, best_score = page, score
-    return best
-
-
-def make_pages(text: str) -> list:
-    """把一段文字切成好幾頁（每頁都是圖片），自動配合圓形鏡片。
-    前面的頁面塞滿整個圓；最後一頁（或只有一頁時）放在正中間。"""
-    pages = []
-    remaining = text.strip()
-    while remaining:
-        page = _one_centered_page(remaining)
-        if page is not None:
-            pages.append(page)
-            break
-        tp = TxTextPage(LAYOUT, remaining)
-        page = tp.measure_next_page()
-        if page is None:
-            break
-        pages.append(page)
-        remaining = tp.remaining_text
-    for page in pages:
-        page.rasterize()
-    return pages
+# 鏡片排版在 lens.py（有層次、有顏色的圓形頁面）
 
 
 # ---------------------------------------------------------------- 手機 App
@@ -168,6 +113,7 @@ class PhoneApp:
         # 問過的答案（新的在最後）。每個答案是幾段文字，每段從新的一頁開始
         # （學單字：第一段是翻譯、第二段是單字卡）
         self.history: list[list[str]] = []
+        self.history_themes: list[int] = []  # 每個答案用當時模式的主題色
         self.hist_idx = -1             # 目前看的是第幾個答案
         self.pages: list = []          # 目前答案切好的頁面
         self.page_idx = 0              # 目前在第幾頁
@@ -189,34 +135,43 @@ class PhoneApp:
 
     # ---- 顯示 ----
 
-    async def send_page(self, page, number: int, total: int) -> None:
-        """傳一頁到鏡片：先傳版面，再一行一張圖，最後傳頁碼"""
-        await self.frame.send_message(TEXT_PAGE_MSG, page.pack())
-        for sprite in page.rasterized_sprites:
-            await self.frame.send_message(TEXT_PAGE_MSG, sprite.pack())
-        await self.frame.send_message(PAGE_INFO_MSG, TxCode(value=(number << 4) | total).pack())
+    @property
+    def theme(self) -> int:
+        """目前模式的主題色（調色盤編號）"""
+        return lens.THEMES[self.mode]
+
+    async def send_page(self, page: lens.Page) -> None:
+        """傳一頁到鏡片：先傳版面（每行的位置和顏色），再一行一張圖"""
+        await self.frame.send_message(STYLED_PAGE_MSG, page.pack())
+        for sprite in page.sprites:
+            await self.frame.send_message(STYLED_PAGE_MSG, sprite.pack())
 
     async def show(self, text: str, number: int = 1, total: int = 1) -> None:
-        """顯示一段短訊息（不是答案），只顯示第一頁；number/total 會顯示在底下"""
-        pages = make_pages(text or " ")
+        """顯示一段短訊息（不是答案），只顯示第一頁；total > 1 時底下畫頁數圓點"""
+        pages = lens.make_pages(text or " ", self.theme)
         if pages:
-            await self.send_page(pages[0], number, min(total, 15))
+            await self.send_page(lens.with_dots(pages[0], number, total, self.theme))
         else:
             await self.clear()
+
+    def mode_screen(self) -> str:
+        hint = {"Learn": "按一下：拍照學單字", "Speak": "按一下：開始聽說練習"}.get(self.mode, "按一下：拍照問 AI")
+        return f"[label]模式\n[big]{ai.MODE_LABELS[self.mode]}\n[hint]{hint}"
 
     async def clear(self) -> None:
         # 傳一個空白的純文字訊息：眼鏡端 print_text 會先清空畫面
         await self.frame.send_message(TEXT_MSG, TxPlainText(text=" ").pack())
 
     async def show_answer_page(self) -> None:
-        total = len(self.pages)
-        await self.send_page(self.pages[self.page_idx], self.page_idx + 1, min(total, 15))
+        await self.send_page(self.pages[self.page_idx])
         self.answer_visible = True
 
     async def open_answer(self, index: int) -> None:
         """切到歷史裡的第 index 個答案，從第一頁開始看"""
         self.hist_idx = index
-        self.pages = [p for part in self.history[index] for p in make_pages(part)]
+        theme = self.history_themes[index]
+        pages = [p for part in self.history[index] for p in lens.make_pages(part, theme)]
+        self.pages = [lens.with_dots(p, k + 1, len(pages), theme) for k, p in enumerate(pages)]
         self.page_idx = 0
         await self.show_answer_page()
 
@@ -259,7 +214,7 @@ class PhoneApp:
         for code in (CLICK_SUBS_MSG, TAP_SUBS_MSG, HEAD_SUBS_MSG):
             await self.frame.send_message(code, TxCode(value=1).pack())
 
-        await self.show(f"{ai.MODE_LABELS[self.mode]}\n按一下：問 AI")
+        await self.show(self.mode_screen())
 
     # ---- 眼鏡按鈕 ----
 
@@ -287,23 +242,23 @@ class PhoneApp:
             jpeg = await asyncio.wait_for(self.photos.get(), timeout=10)
         except asyncio.TimeoutError:
             print("❌ 等不到照片")
-            await self.show("拍照失敗，請再試一次")
+            await self.show("[bad]拍照失敗\n[hint]請再試一次")
             return
 
         OUT.mkdir(exist_ok=True)
         (OUT / "last_photo.jpg").write_bytes(jpeg)
         print(f"   收到照片 {len(jpeg) // 1024} KB → sim_output/last_photo.jpg")
 
-        await self.show("思考中…")
+        await self.show(f"[label]{ai.MODE_LABELS[self.mode]}\n思考中…")
         try:
             answer = await self.ask(jpeg, self.mode)
         except Exception as e:
             print(f"❌ AI 錯誤：{e!r}")
-            await self.show("AI 出錯了，請再試一次")
+            await self.show("[bad]AI 出錯了\n[hint]請再試一次")
             return
 
         if isinstance(answer, dict):  # 學單字：翻譯 + 單字卡
-            parts = [answer["translation"]]
+            parts = [f"[label]翻譯\n{answer['translation']}"]
             card = answer.get("word")
             if card:
                 added = self.vocab.add(card)
@@ -313,6 +268,7 @@ class PhoneApp:
             parts = [answer]
 
         self.history.append(parts)
+        self.history_themes.append(self.theme)
         await self.open_answer(len(self.history) - 1)
         print(f"🤖 AI：{' / '.join(parts)}（{len(self.pages)} 頁）")
 
@@ -325,7 +281,7 @@ class PhoneApp:
             await self.show_answer_page()
             print("👀 再顯示答案")
         else:
-            await self.show("還沒有答案")
+            await self.show("[hint]還沒有答案")
 
     async def switch_mode(self) -> None:
         if self.recording:  # 錄音中切模式：這題不算
@@ -334,7 +290,7 @@ class PhoneApp:
         self.mode = ai.MODES[(i + 1) % len(ai.MODES)]
         self.answer_visible = False
         print(f"🔄 切換到 {ai.MODE_LABELS[self.mode]}")
-        await self.show(ai.MODE_LABELS[self.mode])
+        await self.show(self.mode_screen())
 
     # ---- 點鏡腳：翻頁、看歷史 ----
 
@@ -383,12 +339,12 @@ class PhoneApp:
             pcm = await asyncio.to_thread(speech.tts_pcm, question)
 
             # 規範：作答前不顯示題目文字，只說「聽題目」
-            await self.show("聽題目…\n（骨傳導播放）")
+            await self.show("[label]聽說練習\n聽題目…\n[hint]骨傳導播放中")
             await self.frame.send_message(SPK_START_MSG, TxCode(value=1).pack())
             await self.speaker_play(pcm)
             await self.frame.send_message(SPK_STOP_MSG, TxCode(value=1).pack())
 
-            await self.show("換你回答\n用英文說\n說完按一下")
+            await self.show("[label]換你回答\n[big]用英文說\n[hint]說完按一下")
             await self.frame.send_message(REC_START_MSG, TxCode(value=1).pack())
             self.recording = True
             self.rec_timer = asyncio.ensure_future(self._auto_stop())
@@ -444,33 +400,34 @@ class PhoneApp:
         (OUT / "last_answer.wav").write_bytes(speech.pcm_to_wav(clip))
         print(f"🎙 錄到 {speech.duration(clip):.1f} 秒 → sim_output/last_answer.wav")
         if not clip:
-            await self.show("沒有錄到聲音\n再按一下重來")
+            await self.show("[bad]沒有錄到聲音\n[hint]再按一下重來")
             return
 
-        await self.show("批改中…")
+        await self.show("[label]聽說練習\n批改中…")
         try:
             answer = await self.transcribe(clip, drill)
             result = await self.check(drill["question"], answer, drill)
         except NotImplementedError as e:
-            await self.show(str(e))
+            await self.show(f"[bad]{e}")
             return
         except Exception as e:
             print(f"❌ 批改錯誤：{e!r}")
-            await self.show("批改出錯了，請再試一次")
+            await self.show("[bad]批改出錯了\n[hint]請再試一次")
             return
         print(f"🗣 你說：{answer}")
 
-        parts = [f"題目\n{drill['question']}", f"你說\n{answer}"]
+        said = "" if result.get("correct") else "[bad]"
+        parts = [f"[label]題目\n{drill['question']}", f"[label]你說\n{said}{answer}"]
         if result.get("correct"):
-            parts.append(f"很好！\n{result['explanation']}")
+            parts.append(f"[good]很好！\n{result['explanation']}")
             print("✅ 答對")
         else:
             err_id = self.errors.add(
                 source="Speaking", category=result.get("category", ""),
                 original=answer, corrected=result["corrected"],
                 explanation=result["explanation"], related_grammar=result.get("related_grammar", ""))
-            parts.append(f"更好的說法\n{result['corrected']}")
-            parts.append(f"{result['explanation']}\n\n已記進錯誤庫 {err_id}")
+            parts.append(f"[label]更好的說法\n[good]{result['corrected']}")
+            parts.append(f"[label]錯在哪\n{result['explanation']}\n[hint]已記進錯誤庫 {err_id}")
             print(f"📝 {err_id}：{result['corrected']}")
 
         row = vocab.update_skills(self.vocab, drill["word"],
@@ -480,6 +437,7 @@ class PhoneApp:
             print(f"   {drill['word']}：聽力 {row['listening_mastery']}、口說 {row['speaking_mastery']}")
 
         self.history.append(parts)
+        self.history_themes.append(self.theme)
         await self.open_answer(len(self.history) - 1)
 
     # ---- 頭部手勢 ----
@@ -533,18 +491,19 @@ class PhoneApp:
             self.review = None
             ok, miss = self.review_score
             print(f"✅ 複習完成：記得 {ok}、忘了 {miss}")
-            await self.show(f"複習完成\n記得 {ok}　忘了 {miss}")
+            await self.show(f"[label]複習完成\n[big]{ok} / {ok + miss}\n[sub]記得 {ok}　忘了 {miss}")
 
     # ---- 待機畫面 ----
 
     async def show_idle(self) -> None:
         now = time.strftime("%H:%M")
-        lines = [now, ai.MODE_LABELS[self.mode]]
+        status = ai.MODE_LABELS[self.mode]
         if self.battery is not None:
-            lines.append(f"電量 {self.battery}%")
+            status += f"　電量 {self.battery}%"
+        lines = [f"[big]{now}", f"[sub]{status}"]
         due = len(self.vocab.due())
         if due:
-            lines += [f"待複習 {due} 字", "點鏡腳開始"]
+            lines += [f"[accent]待複習 {due} 字", "[hint]點鏡腳開始"]
         await self.show("\n".join(lines))
         self.idle_minute = now
         self.answer_visible = False

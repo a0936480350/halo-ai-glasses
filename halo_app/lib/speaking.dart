@@ -81,7 +81,7 @@ Drill drillFromRow(Map<String, String> row) {
     'Use the word $word in a sentence.', word, null, answer,
     CheckResult(
       understood: true, correct: true, corrected: answer,
-      explanation: collocation.isEmpty ? '用法正確。' : '用法正確。\n常見搭配\n$collocation',
+      explanation: collocation.isEmpty ? '用法正確。' : '用法正確。\n[sub]常見搭配\n[sub]$collocation',
     ),
   );
 }

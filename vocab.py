@@ -122,22 +122,24 @@ def drill_order(rows: list[dict], day: dt.date | None = None) -> list[dict]:
 
 
 def card_front(row: dict) -> str:
-    return f"{row['word']}\n\n點一下看意思"
+    return f"[label]複習\n[big]{row['word']}\n[hint]點一下看意思"
 
 
 def card_back(row: dict) -> str:
-    lines = [row["word"], f"{row['phonetic']} {row['part_of_speech']}".strip(), row["meaning"]]
+    """樣式標記見 lens.py：大字是單字、灰色是音標和搭配詞"""
+    lines = [f"[big]{row['word']}", f"[sub]{row['phonetic']} {row['part_of_speech']}".strip(), row["meaning"]]
     if row.get("collocation"):
-        lines.append(row["collocation"])
-    lines.append("1下記得　2下忘了")
-    return "\n".join(x for x in lines if x)
+        lines.append(f"[sub]{row['collocation']}")
+    lines.append("[hint]1下記得　2下忘了")
+    return "\n".join(x for x in lines if x and x != "[sub]")
 
 
 def card_new(card: dict, added: bool) -> str:
-    head = "新單字" if added else "已在單字庫"
-    lines = [head, card["word"], f"{card.get('phonetic', '')} {card.get('part_of_speech', '')}".strip(),
-             card.get("meaning", ""), card.get("collocation", "")]
-    return "\n".join(x for x in lines if x)
+    head = "[label]新單字" if added else "[label]已在單字庫"
+    lines = [head, f"[big]{card['word']}",
+             f"[sub]{card.get('phonetic', '')} {card.get('part_of_speech', '')}".strip(),
+             card.get("meaning", ""), f"[sub]{card.get('collocation', '')}"]
+    return "\n".join(x for x in lines if x and x != "[sub]")
 
 
 def _level(value: str) -> int:

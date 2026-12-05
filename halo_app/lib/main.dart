@@ -6,7 +6,6 @@ import 'package:brilliant_msg/rx/click.dart';
 import 'package:brilliant_msg/rx/tap.dart';
 import 'package:brilliant_msg/tx/code.dart';
 import 'package:brilliant_msg/tx/plain_text.dart';
-import 'package:brilliant_msg/tx/text_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:logging/logging.dart';
@@ -43,7 +42,7 @@ const int textMsg = 0x0a; // 手機 → 眼鏡：純文字（這裡只拿來清�
 const int tapSubsMsg = 0x10; // 手機 → 眼鏡：訂閱點鏡腳
 const int headSubsMsg = 0x14; // 手機 → 眼鏡：訂閱抬頭/低頭
 const int textPageMsg = 0x20; // 手機 → 眼鏡：一頁文字（畫成圖片）
-const int pageInfoMsg = 0x21; // 手機 → 眼鏡：頁碼
+const int styledPageMsg = 0x22; // 手機 → 眼鏡：一頁文字，每行有自己的顏色（lens_text.dart）
 const int headMsg = 0x13; // 眼鏡 → 手機：1=低頭、2=抬頭
 const int recStartMsg = 0x30; // 手機 → 眼鏡：開始錄音（聲音用 0x05 / 0x06 傳回來）
 const int recStopMsg = 0x31; // 手機 → 眼鏡：停止錄音
@@ -72,8 +71,9 @@ class MainAppState extends State<MainApp>
   /// 問過的答案（新的在最後）。每個答案是幾段文字，每段從新的一頁開始
   /// （學單字：第一段是翻譯、第二段是單字卡）
   final List<List<String>> _history = [];
+  final List<int> _historyThemes = []; // 每個答案用當時模式的主題色
   int _histIdx = -1; // 目前看的是第幾個答案
-  List<PageData> _pages = []; // 目前答案切好的頁面
+  List<LensPage> _pages = []; // 目前答案切好的頁面
   int _pageIdx = 0; // 目前在第幾頁
 
   bool _answerVisible = false; // 鏡片上現在有沒有顯示答案
@@ -157,7 +157,7 @@ class MainAppState extends State<MainApp>
     });
     await frame!.sendMessage(headSubsMsg, on);
 
-    await show('${AiService.modeLabels[_mode]}\n按一下：問 AI');
+    await show(_modeScreen);
     _activity();
   }
 
@@ -175,21 +175,33 @@ class MainAppState extends State<MainApp>
 
   // ------------------------------------------------------------ 鏡片顯示
 
-  /// 傳一頁到鏡片：先傳版面，再一行一張圖，最後傳頁碼
-  Future<void> sendPage(PageData page, int number, int total) async {
+  /// 目前模式的主題色（調色盤編號）
+  int get _theme => lensThemes[_mode]!;
+
+  /// 傳一頁到鏡片：先傳版面（每行的位置和顏色），再一行一張圖
+  Future<void> sendPage(LensPage page) async {
     if (frame == null) return;
-    await frame!.sendMessage(textPageMsg, page.pack());
-    for (final sprite in page.rasterizedSprites) {
-      await frame!.sendMessage(textPageMsg, sprite.pack());
+    await frame!.sendMessage(styledPageMsg, page.pack());
+    for (final sprite in page.sprites) {
+      await frame!.sendMessage(styledPageMsg, sprite.pack());
     }
-    await frame!.sendMessage(pageInfoMsg, TxCode(value: (number << 4) | total).pack());
   }
 
-  /// 顯示一段短訊息（不是答案），只顯示第一頁
+  /// 顯示一段短訊息（不是答案），只顯示第一頁；total > 1 時底下畫頁數圓點。
+  /// 樣式標記（[label]、[big]…）見 lens_text.dart
   Future<void> show(String text, {int number = 1, int total = 1}) async {
-    final pages = await makePages(text);
+    final pages = await makePages(text, theme: _theme);
     if (pages.isEmpty) return clear();
-    await sendPage(pages.first, number, total.clamp(1, 15));
+    await sendPage(await withDots(pages.first, number, total, _theme));
+  }
+
+  String get _modeScreen {
+    final hint = switch (_mode) {
+      'Learn' => '按一下：拍照學單字',
+      'Speak' => '按一下：開始聽說練習',
+      _ => '按一下：拍照問 AI',
+    };
+    return '[label]模式\n[big]${AiService.modeLabels[_mode]}\n[hint]$hint';
   }
 
   /// 清空鏡片：傳一個空白純文字，眼鏡端 print_text 會先清畫面
@@ -199,15 +211,16 @@ class MainAppState extends State<MainApp>
   }
 
   Future<void> showAnswerPage() async {
-    final total = _pages.length.clamp(1, 15); // 頁碼只有 4 bits
-    await sendPage(_pages[_pageIdx], _pageIdx + 1, total);
+    await sendPage(_pages[_pageIdx]);
     _answerVisible = true;
   }
 
   /// 切到歷史裡的第 index 個答案，從第一頁開始看
   Future<void> openAnswer(int index) async {
     _histIdx = index;
-    _pages = [for (final part in _history[index]) ...await makePages(part)];
+    final theme = _historyThemes[index];
+    final pages = [for (final part in _history[index]) ...await makePages(part, theme: theme)];
+    _pages = [for (var k = 0; k < pages.length; k++) await withDots(pages[k], k + 1, pages.length, theme)];
     _pageIdx = 0;
     setState(() {});
     await showAnswerPage();
@@ -251,7 +264,7 @@ class MainAppState extends State<MainApp>
     } else if (_pages.isNotEmpty) {
       await showAnswerPage();
     } else {
-      await show('還沒有答案');
+      await show('[hint]還沒有答案');
     }
   }
 
@@ -260,7 +273,7 @@ class MainAppState extends State<MainApp>
     final i = AiService.modes.indexOf(_mode);
     setState(() => _mode = AiService.modes[(i + 1) % AiService.modes.length]);
     _answerVisible = false;
-    await show(AiService.modeLabels[_mode]!);
+    await show(_modeScreen);
   }
 
   void startPipeline() {
@@ -274,21 +287,22 @@ class MainAppState extends State<MainApp>
     final jpeg = photo.$1;
     try {
       setState(() => _image = Image.memory(jpeg, gaplessPlayback: true));
-      await show('思考中…');
+      await show('[label]${AiService.modeLabels[_mode]}\n思考中…');
 
       final answer = await _ai.ask(jpeg, _mode);
 
-      final parts = [answer.text];
+      final parts = [answer.word != null ? '[label]翻譯\n${answer.text}' : answer.text];
       final card = answer.word;
       if (card != null && _vocab != null) {
         final added = await _vocab!.add(card); // 學單字：存進單字庫
         parts.add(cardNew(card, added));
       }
       _history.add(parts);
+      _historyThemes.add(_theme);
       await openAnswer(_history.length - 1);
     } catch (e) {
       _log.severe('處理照片失敗: $e');
-      await show('出錯了，請再試一次');
+      await show('[bad]出錯了\n[hint]請再試一次');
     } finally {
       _processing = false;
       _activity();
@@ -359,10 +373,10 @@ class MainAppState extends State<MainApp>
           : await _tts.invokeMethod<Uint8List>('pcm', {'text': drill.question}) ?? Uint8List(0);
 
       // 規範：作答前不顯示題目文字，只說「聽題目」
-      await show('聽題目…\n（骨傳導播放）');
+      await show('[label]聽說練習\n聽題目…\n[hint]骨傳導播放中');
       await speakerPlay(pcm);
 
-      await show('換你回答\n用英文說\n說完按一下');
+      await show('[label]換你回答\n[big]用英文說\n[hint]說完按一下');
       _clip = RxAudio().attach(frame!.dataResponse).first; // 錄完會收到整段聲音
       await frame!.sendMessage(recStartMsg, TxCode(value: 1).pack());
       _recording = true;
@@ -390,31 +404,32 @@ class MainAppState extends State<MainApp>
     final clip = await _stopMic();
     final drill = _drill!;
     if (clip.isEmpty) {
-      await show('沒有錄到聲音\n再按一下重來');
+      await show('[bad]沒有錄到聲音\n[hint]再按一下重來');
       return;
     }
 
-    await show('批改中…');
+    await show('[label]聽說練習\n批改中…');
     final answer = await _speaking.transcribe(clip, drill);
     final result = await _speaking.check(drill.question, answer, drill);
 
-    final parts = ['題目\n${drill.question}', '你說\n$answer'];
+    final parts = ['[label]題目\n${drill.question}', '[label]你說\n${result.correct ? '' : '[bad]'}$answer'];
     if (result.correct) {
-      parts.add('很好！\n${result.explanation}');
+      parts.add('[good]很好！\n${result.explanation}');
     } else {
       final id = await _errors!.add(
         source: 'Speaking', category: result.category,
         original: answer, corrected: result.corrected,
         explanation: result.explanation, relatedGrammar: result.relatedGrammar,
       );
-      parts.add('更好的說法\n${result.corrected}');
-      parts.add('${result.explanation}\n\n已記進錯誤庫 $id');
+      parts.add('[label]更好的說法\n[good]${result.corrected}');
+      parts.add('[label]錯在哪\n${result.explanation}\n[hint]已記進錯誤庫 $id');
     }
     if (_vocab != null) {
       await updateSkills(_vocab!, drill.word, listening: result.understood, speaking: result.correct);
     }
 
     _history.add(parts);
+    _historyThemes.add(_theme);
     await openAnswer(_history.length - 1);
     _activity();
   }
@@ -452,7 +467,7 @@ class MainAppState extends State<MainApp>
       await showReviewCard();
     } else {
       _review = null;
-      await show('複習完成\n記得 $_remembered　忘了 $_forgot');
+      await show('[label]複習完成\n[big]$_remembered / ${_remembered + _forgot}\n[sub]記得 $_remembered　忘了 $_forgot');
     }
     setState(() {});
   }
@@ -487,11 +502,11 @@ class MainAppState extends State<MainApp>
     final time = '${now.hour.toString().padLeft(2, '0')}:'
         '${now.minute.toString().padLeft(2, '0')}';
     final due = _vocab?.due().length ?? 0;
+    final status = batteryLevel > 0 ? '${AiService.modeLabels[_mode]}　電量 $batteryLevel%' : AiService.modeLabels[_mode]!;
     final lines = [
-      time,
-      AiService.modeLabels[_mode]!,
-      if (batteryLevel > 0) '電量 $batteryLevel%',
-      if (due > 0) ...['待複習 $due 字', '點鏡腳開始'],
+      '[big]$time',
+      '[sub]$status',
+      if (due > 0) ...['[accent]待複習 $due 字', '[hint]點鏡腳開始'],
     ];
     _answerVisible = false;
     await show(lines.join('\n'));
@@ -501,7 +516,7 @@ class MainAppState extends State<MainApp>
 
   @override
   Widget build(BuildContext context) {
-    final answer = _histIdx >= 0 ? _history[_histIdx].join('\n\n') : '';
+    final answer = _histIdx >= 0 ? _history[_histIdx].map(lensPlainText).join('\n\n') : '';
     final vocabCount = _vocab?.rows.length ?? 0;
     final dueCount = _vocab?.due().length ?? 0;
     return MaterialApp(

@@ -240,6 +240,13 @@ cd ~/Developer/Halo && .venv/bin/python demo_video.py         # 錄示範影片 
 - 編譯 iOS（不用簽章、不用眼鏡）：`cd halo_app && flutter build ios --simulator --debug`
 - 單元測試：`cd halo_app && flutter test`
 
+**鏡片畫面的顏色（訊息 0x22）**
+- Halo 的調色盤是全域的 16 格，第 0 格＝透明。每行字畫成 1-bit 圖，眼鏡用 `palette_offset = 顏色 - 1` 畫，同一張圖就能換顏色
+- 開機時 `frame_app.lua` 的 `set_palette()` 用 `assign_color` 把第 1～11 格改成自己的顏色（白、灰、暗灰、綠、橘、黃、五個模式主題色），要跟 `lens.py` 的 `PALETTE` 一致
+- 表頭：`0xFE, 寬, 高, 行數, 每行 x(2) y(2) 顏色(1)`；圖片的格式跟官方 text_page 一樣
+- 文字裡用行首標記決定樣式：`[label]` `[big]` `[sub]` `[hint]` `[good]` `[bad]` `[accent]`
+- 鏡片是疊加光：黑色＝透明，不要鋪背景（擋視線又耗電），層次靠字級、顏色、細線條
+
 **聽說練習的題目語音（iOS 原生）**
 - Flutter 呼叫 channel `halo/tts` 的 `pcm`，`AppDelegate.swift` 用 `AVSpeechSynthesizer.write` 把題目念成聲音，
   再用 `AVAudioConverter` 轉成眼鏡喇叭要的 **8 kHz 16-bit 單聲道 PCM**
