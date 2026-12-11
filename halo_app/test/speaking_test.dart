@@ -76,4 +76,56 @@ void main() {
     // 單字庫是空的：輪流出寫好的題目
     expect(SpeakingService().nextDrill().word, 'attend');
   });
+
+  test('語音轉文字：用注入的辨識器，這題的單字當提示', () async {
+    final stt = _FakeStt('It leave from platform three.');
+    final service = SpeakingService(stt: stt);
+    final drill = drills[2];
+    expect(await service.transcribe([1, 2, 3, 4], drill), 'It leave from platform three.');
+    expect(stt.lastHints, ['platform']);
+    expect(stt.lastSampleRate, 8000);
+  });
+
+  test('語音辨識失敗會丟 SttException（鏡片顯示訊息）', () async {
+    final service = SpeakingService(stt: _FakeStt(null));
+    expect(() => service.transcribe([0, 0], drills[0]), throwsA(isA<SttException>()));
+  });
+
+  test('假批改：只有跟寫好的答案一樣才有結論，其他不計分', () async {
+    final service = SpeakingService(stt: _FakeStt(''));
+    final drill = drills[2]; // 寫好的答案 It leave…（錯）→ 參考 It leaves…
+
+    final wrong = await service.check(drill.question, 'it leave from platform three', drill);
+    expect(wrong.graded, isTrue);
+    expect(wrong.correct, isFalse); // 標點、大小寫不影響比對
+
+    final right = await service.check(drill.question, 'It leaves from platform three?', drill);
+    expect(right.graded, isTrue);
+    expect(right.correct, isTrue);
+
+    final other = await service.check(drill.question, 'Platform five, I think.', drill);
+    expect(other.graded, isFalse); // 不假裝批改過
+    expect(other.corrected, 'It leaves from platform three.');
+    expect(other.explanation, contains('有用到 platform'));
+
+    final noWord = await service.check(drill.question, 'I do not know.', drill);
+    expect(noWord.graded, isFalse);
+    expect(noWord.explanation, contains('沒聽到 platform'));
+  });
+}
+
+class _FakeStt implements SpeechToText {
+  final String? reply; // null ＝ 模擬辨識失敗
+  List<String>? lastHints;
+  int? lastSampleRate;
+
+  _FakeStt(this.reply);
+
+  @override
+  Future<String> transcribe(List<int> pcm, {int sampleRate = 8000, List<String> hints = const []}) async {
+    lastHints = hints;
+    lastSampleRate = sampleRate;
+    if (reply == null) throw const SttException('denied', '沒有語音辨識權限');
+    return reply!;
+  }
 }

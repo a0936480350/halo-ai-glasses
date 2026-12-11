@@ -254,6 +254,15 @@ cd ~/Developer/Halo && .venv/bin/python demo_video.py         # 錄示範影片 
 - 新版 Flutter 樣板用 `FlutterImplicitEngineDelegate`：channel 要在 `didInitializeImplicitFlutterEngine` 裡，
   用 `engineBridge.pluginRegistry.registrar(forPlugin:)` 拿 messenger 註冊
 
+**聽說練習的語音轉文字（iOS 原生）**
+- Flutter 呼叫 channel `halo/stt` 的 `transcribe`（傳眼鏡錄到的 8 kHz 16-bit PCM），`AppDelegate.swift` 的 `HaloStt`
+  加上 WAV 檔頭寫成暫存檔，交給 `SFSpeechURLRecognitionRequest`；這題的單字放進 `contextualStrings` 比較不會聽錯
+- 手機支援就 `requiresOnDeviceRecognition`（不上網）；離線模型還沒準備好（`kLSRErrorDomain`，模擬器一定會）就改用 Apple 伺服器辨識一次
+- `Info.plist` 要有 `NSSpeechRecognitionUsageDescription`；第一次會跳權限，拒絕的話鏡片顯示「到設定 → Halo 打開」
+- 實測：`cd halo_app && flutter test integration_test/stt_test.dart -d <模擬器>`（用 `q1.pcm` 題目語音當輸入）。
+  每次跑都會重裝 App，第一次要在模擬器按「允許」
+- 批改還是假資料：說的跟寫好的答案不一樣就**不計分**（`CheckResult.graded = false`），等接 AI
+
 **單字庫 ⇄ TOEIC-Learning**
 ```bash
 cd ~/Developer/Halo && .venv/bin/python sync_vocab.py ~/路徑/TOEIC-Learning          # 只列出會改什麼

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>把你在聽說練習用英文回答的錄音轉成文字（能在手機上辨識就不上網）</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>需要藍牙來連接 Halo 眼鏡</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>

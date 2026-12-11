@@ -1,14 +1,16 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import 'vocab_store.dart';
 
 /// 聽說練習：題目、批改結果、錯誤庫。跟電腦端 ai.py（DRILLS）/ errorlog.py 對應。
 ///
 /// 流程：眼鏡喇叭播一題 → 你用英文回答（眼鏡麥克風錄音）→ 語音轉文字 → AI 批改
-/// 現在是假資料：題目語音放在 assets/drills/（用 macOS say 產生），
-/// 語音轉文字和批改先回寫好的結果。之後：
-/// - 語音轉文字：iOS 內建語音辨識（免費、離線）
-/// - 批改：自己的後端呼叫 AI（ai.py 的 check_claude 已經寫好 prompt）
+/// - 題目語音：寫好的題目用 assets/drills/（macOS say 產生），其他的手機現場合成（AppDelegate.swift 的 HaloTts）
+/// - 語音轉文字：iOS 內建語音辨識（AppDelegate.swift 的 HaloStt，免費，能在手機上辨識就不上網）
+/// - 批改：還是假資料（AI 廠商和預算還沒決定）。你說的跟寫好的答案一樣才給寫好的批改，
+///   說了別的就只顯示參考說法、這題不計分（不記錯誤庫、不改熟練度），不假裝批改過
 
 class Drill {
   final String question;
@@ -21,6 +23,7 @@ class Drill {
 }
 
 class CheckResult {
+  final bool graded; // false ＝ 沒有真的批改（AI 還沒接上），不記錯誤庫、不改熟練度
   final bool understood;
   final bool correct;
   final String corrected;
@@ -29,6 +32,7 @@ class CheckResult {
   final String relatedGrammar;
 
   const CheckResult({
+    this.graded = true,
     required this.understood,
     required this.correct,
     required this.corrected,
@@ -95,9 +99,82 @@ Map<String, String>? pickDrillWord(List<Map<String, String>> rows, [String? last
   return order.isEmpty ? null : order.first;
 }
 
+// ---------------------------------------------------------------- 語音轉文字
+
+/// 語音辨識失敗（沒權限、這台手機不支援……），message 直接顯示在鏡片上
+class SttException implements Exception {
+  final String code;
+  final String message;
+  final String? detail; // 系統的錯誤（除錯用，不顯示在鏡片）
+  const SttException(this.code, this.message, [this.detail]);
+
+  @override
+  String toString() => 'SttException($code): $message${detail == null ? '' : ' [$detail]'}';
+}
+
+/// 語音轉文字：眼鏡麥克風的 PCM（16-bit 單聲道）→ 英文句子；什麼都沒聽到回傳空字串
+abstract class SpeechToText {
+  Future<String> transcribe(List<int> pcm, {int sampleRate = 8000, List<String> hints = const []});
+}
+
+/// iOS 內建語音辨識（Speech framework），透過 channel `halo/stt` 呼叫 AppDelegate.swift 的 HaloStt。
+/// 免費；手機支援就在手機上辨識（不上網），不支援時 allowServer = true 才送到 Apple 的伺服器（也免費）
+class IosSpeechToText implements SpeechToText {
+  static const _channel = MethodChannel('halo/stt');
+  final bool allowServer;
+
+  const IosSpeechToText({this.allowServer = true});
+
+  @override
+  Future<String> transcribe(List<int> pcm, {int sampleRate = 8000, List<String> hints = const []}) async {
+    try {
+      final text = await _channel.invokeMethod<String>('transcribe', {
+        'pcm': pcm is Uint8List ? pcm : Uint8List.fromList(pcm),
+        'sampleRate': sampleRate,
+        'locale': 'en-US',
+        'hints': hints,
+        'allowServer': allowServer,
+      });
+      return (text ?? '').trim();
+    } on PlatformException catch (e) {
+      throw SttException(e.code, e.message ?? '語音辨識失敗', e.details?.toString());
+    } on MissingPluginException {
+      throw const SttException('unavailable', '這台裝置沒有語音辨識');
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 批改（假資料）
+
+String _normalize(String text) => text
+    .toLowerCase()
+    .replaceAll(RegExp(r"[^a-z0-9' ]"), ' ')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
+/// 假批改：AI 還沒接上前，只對「跟寫好的答案一字不差」的回答給結論，其他不計分
+CheckResult fakeCheck(Drill drill, String answer) {
+  final said = _normalize(answer);
+  if (said == _normalize(drill.fakeAnswer)) return drill.fakeCheck;
+  if (said == _normalize(drill.fakeCheck.corrected)) {
+    return CheckResult(understood: true, correct: true, corrected: answer, explanation: '跟參考說法一樣，很好！');
+  }
+  final usedWord = said.contains(_normalize(drill.word));
+  return CheckResult(
+    graded: false,
+    understood: true,
+    correct: false,
+    corrected: drill.fakeCheck.corrected,
+    explanation: usedWord ? '有用到 ${drill.word}。' : '沒聽到 ${drill.word} 這個字。',
+  );
+}
+
 class SpeakingService {
+  final SpeechToText stt;
   int _next = 0;
   String? _lastWord;
+
+  SpeakingService({SpeechToText? stt}) : stt = stt ?? const IosSpeechToText();
 
   /// 出下一題：用單字庫挑字（到期的、口說還沒練過的優先）。
   /// 有寫好的題目（含錄好的聲音）就用寫好的；單字庫是空的就輪流出寫好的題目
@@ -114,16 +191,13 @@ class SpeakingService {
     return drill;
   }
 
-  /// TODO: 換成 iOS 內建語音辨識
-  Future<String> transcribe(List<int> pcm, Drill drill) async {
-    await Future.delayed(const Duration(milliseconds: 500));
-    return drill.fakeAnswer;
-  }
+  /// 語音轉文字：把這題的單字當提示，辨識比較不會聽錯
+  Future<String> transcribe(List<int> pcm, Drill drill) => stt.transcribe(pcm, hints: [drill.word]);
 
-  /// TODO: 換成後端呼叫 AI 批改
+  /// TODO: 換成後端呼叫 AI 批改（等決定廠商和預算）
   Future<CheckResult> check(String question, String answer, Drill drill) async {
-    await Future.delayed(const Duration(milliseconds: 500));
-    return drill.fakeCheck;
+    await Future.delayed(const Duration(milliseconds: 300));
+    return fakeCheck(drill, answer);
   }
 }
 

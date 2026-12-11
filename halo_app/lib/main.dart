@@ -30,7 +30,8 @@ import 'vocab_store.dart';
 //   學單字    「學單字」模式拍照 → 翻譯＋單字卡，自動存進單字庫（App 文件夾的 vocabulary.csv）
 //             待機時點鏡腳開始複習：點一下翻面 → 點一下記得／點兩下忘了
 //   聽說練習  「聽說練習」模式按一下 → 眼鏡喇叭播一題（作答前不顯示題目文字）
-//             → 用英文回答（眼鏡麥克風錄音）→ 說完按一下 → 題目／你說的／更好的說法
+//             → 用英文回答（眼鏡麥克風錄音）→ 說完按一下 → iOS 語音辨識轉文字
+//             → 題目／你說的／更好的說法（批改還是假資料：不是寫好的答案就只給參考說法、不計分）
 //             答錯記進錯誤庫（App 文件夾的 error-log.md，格式同 TOEIC-Learning）
 
 void main() => runApp(const MainApp());
@@ -408,12 +409,30 @@ class MainAppState extends State<MainApp>
       return;
     }
 
+    await show('[label]聽說練習\n辨識中…');
+    final String answer;
+    try {
+      answer = await _speaking.transcribe(clip, drill);
+    } on SttException catch (e) {
+      _log.warning('語音辨識失敗：$e');
+      await show('[bad]${e.message}\n[hint]再按一下重來');
+      return;
+    }
+    if (answer.isEmpty) {
+      await show('[bad]沒聽清楚\n[hint]再按一下重來');
+      return;
+    }
+
     await show('[label]聽說練習\n批改中…');
-    final answer = await _speaking.transcribe(clip, drill);
     final result = await _speaking.check(drill.question, answer, drill);
 
-    final parts = ['[label]題目\n${drill.question}', '[label]你說\n${result.correct ? '' : '[bad]'}$answer'];
-    if (result.correct) {
+    final mark = result.graded && !result.correct ? '[bad]' : '';
+    final parts = ['[label]題目\n${drill.question}', '[label]你說\n$mark$answer'];
+    if (!result.graded) {
+      // AI 批改還沒接上：只給參考說法，不記錯誤庫、不改熟練度
+      parts.add('[label]參考說法\n[accent]${result.corrected}');
+      parts.add('${result.explanation}\n[hint]AI 批改還沒接上，這題不計分');
+    } else if (result.correct) {
       parts.add('[good]很好！\n${result.explanation}');
     } else {
       final id = await _errors!.add(
@@ -424,7 +443,7 @@ class MainAppState extends State<MainApp>
       parts.add('[label]更好的說法\n[good]${result.corrected}');
       parts.add('[label]錯在哪\n${result.explanation}\n[hint]已記進錯誤庫 $id');
     }
-    if (_vocab != null) {
+    if (_vocab != null && result.graded) {
       await updateSkills(_vocab!, drill.word, listening: result.understood, speaking: result.correct);
     }
 
